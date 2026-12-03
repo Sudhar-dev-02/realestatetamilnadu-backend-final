@@ -1,6 +1,7 @@
 const { User, ROLES } = require('../models/User');
 const { Property } = require('../models/Property');
 const SubscriptionPlan = require('../models/SubscriptionPlan');
+const { ensureDefaultPlans } = SubscriptionPlan;
 const SubscriptionTransaction = require('../models/SubscriptionTransaction');
 const Review = require('../models/Review');
 const ContactEntry = require('../models/ContactEntry');
@@ -9,7 +10,9 @@ const Blog = require('../models/Blog');
 const FAQ = require('../models/FAQ');
 const PromotionRequest = require('../models/PromotionRequest');
 const PromotionSetting = require('../models/PromotionSetting');
+const PageSetting = require('../models/PageSetting');
 const PropertyEnquiry = require('../models/PropertyEnquiry');
+const mongoose = require('mongoose');
 const { sendSuccess, sendError, sendPaginated } = require('../utils/apiResponse');
 
 // ============================================================================
@@ -70,6 +73,282 @@ const getAdminStats = async (req, res, next) => {
       totalRevenue,
       unreadContactsCount,
     });
+  } catch (error) {
+    next(error);
+  }
+};
+
+let adminBootstrapCache = null;
+let adminBootstrapCacheTime = 0;
+const ADMIN_BOOTSTRAP_TTL_MS = 15000; // 15 seconds in-memory cache
+
+/**
+ * @desc    Composite Admin Bootstrap Endpoint (Consolidates 16 HTTP calls into 1)
+ * @route   GET /api/admin/bootstrap
+ * @access  Private (SUPER_ADMIN)
+ */
+const getAdminBootstrap = async (req, res, next) => {
+  try {
+    const now = Date.now();
+    if (adminBootstrapCache && now - adminBootstrapCacheTime < ADMIN_BOOTSTRAP_TTL_MS) {
+      return sendSuccess(res, 'Admin bootstrap data loaded from cache', adminBootstrapCache);
+    }
+
+    const [
+      // 1. Stats components
+      totalMediators,
+      totalSellers,
+      totalProperties,
+      totalSubscriptionTransactions,
+      totalVerifiedMediators,
+      unassignedSellers,
+      availableProperties,
+      soldProperties,
+      totalRevenueResult,
+      unreadContactsCount,
+
+      // 2. Mediators list
+      mediatorsDocs,
+
+      // 3. Sellers list
+      sellersDocs,
+
+      // 4. Plans
+      plans,
+
+      // 5. Transactions
+      transactions,
+
+      // 6. Pending Subscriptions
+      pendingSubscriptions,
+
+      // 7. Verifications
+      verifications,
+
+      // 8. Reviews
+      reviews,
+
+      // 9. Contacts
+      contacts,
+
+      // 10. Clients
+      clients,
+
+      // 11. Blogs
+      blogs,
+
+      // 12. FAQs
+      faqs,
+
+      // 13. Promotions
+      promotions,
+
+      // 14. Promotion Settings
+      rawPromoSettings,
+
+      // 15. Properties
+      propertiesDocs,
+
+      // 16. Page Settings
+      rawPageSettings,
+    ] = await Promise.all([
+      // Stats
+      User.countDocuments({ role: ROLES.MEDIATOR }),
+      User.countDocuments({ role: ROLES.SELLER }),
+      Property.countDocuments(),
+      SubscriptionTransaction.countDocuments(),
+      User.countDocuments({ role: ROLES.MEDIATOR, isVerified: true }),
+      User.countDocuments({
+        role: ROLES.SELLER,
+        $or: [{ referredBy: null }, { referredBy: { $exists: false } }],
+      }),
+      Property.countDocuments({ status: 'available' }),
+      Property.countDocuments({ status: 'sold' }),
+      SubscriptionTransaction.aggregate([
+        { $match: { transactionStatus: 'success' } },
+        { $group: { _id: null, total: { $sum: '$amountPaid' } } },
+      ]),
+      ContactEntry.countDocuments({ status: 'unread' }),
+
+      // Mediators (first 50)
+      User.find({ role: ROLES.MEDIATOR }).select('-password').sort({ createdAt: -1 }).limit(50).lean(),
+
+      // Sellers (first 50)
+      User.find({ role: ROLES.SELLER })
+        .select('-password')
+        .populate('referredBy', 'name email phone referralCode profile')
+        .sort({ createdAt: -1 })
+        .limit(50)
+        .lean(),
+
+      // Plans (auto-seed defaults if empty)
+      (async () => {
+        await ensureDefaultPlans();
+        return SubscriptionPlan.find().sort({ order: 1 }).lean();
+      })(),
+
+      // Transactions (recent 100)
+      SubscriptionTransaction.find()
+        .populate('user', 'name email role subscription queuedSubscription')
+        .populate('property', 'title price city district propertyType images')
+        .sort({ purchaseDate: -1 })
+        .limit(100)
+        .lean(),
+
+      // Pending Subscriptions
+      User.find({ 'subscription.status': 'pending_verification' })
+        .select('-password')
+        .sort({ 'subscription.submittedAt': -1 })
+        .lean(),
+
+      // Verifications
+      User.find({ role: ROLES.MEDIATOR })
+        .select('name email phone referralCode isVerified verificationStatus verificationDate verificationNotes profile createdAt')
+        .sort({ updatedAt: -1 })
+        .lean(),
+
+      // Reviews
+      Review.find().sort({ order: 1, createdAt: -1 }).lean(),
+
+      // Contacts
+      ContactEntry.find().sort({ createdAt: -1 }).lean(),
+
+      // Clients
+      Client.find().sort({ order: 1, createdAt: -1 }).lean(),
+
+      // Blogs
+      Blog.find().sort({ createdAt: -1 }).lean(),
+
+      // FAQs
+      FAQ.find().sort({ order: 1, createdAt: -1 }).lean(),
+
+      // Promotions
+      PromotionRequest.find()
+        .populate('mediator', 'name email phone role')
+        .populate('property')
+        .sort({ createdAt: -1 })
+        .lean(),
+
+      // Promo Settings
+      PromotionSetting.findOne().lean(),
+
+      // Properties (optimized for initial dashboard bootstrap)
+      Property.find({})
+        .populate('seller', 'name email phone role referralCode isVerified profile')
+        .populate('mediator', 'name email phone referralCode isVerified profile')
+        .select('title propertyId price city district propertyType status purpose beds baths sqft landArea landUnit images createdAt isFeatured ownerName contactPhone')
+        .sort({ createdAt: -1 })
+        .limit(60)
+        .lean(),
+
+      // Page Settings
+      PageSetting.findOne({ key: 'payment_terms' }).lean(),
+    ]);
+
+    // Format Stats
+    const totalRevenue = totalRevenueResult[0]?.total || 0;
+    const assignedSellers = totalSellers - unassignedSellers;
+    const stats = {
+      totalMediators,
+      totalSellers,
+      totalProperties,
+      totalPropertyListings: totalProperties,
+      totalSubscriptionTransactions,
+      totalVerifiedMediators,
+      assignedSellers,
+      unassignedSellers,
+      availableProperties,
+      soldProperties,
+      totalRevenue,
+      unreadContactsCount,
+    };
+
+    // Calculate mediator counts & map
+    const mediatorIds = mediatorsDocs.map((m) => m._id);
+    const sellerIds = sellersDocs.map((s) => s._id);
+
+    const [medSellerCounts, medPropertyCounts, sellerPropertyCounts] = await Promise.all([
+      User.aggregate([
+        { $match: { role: ROLES.SELLER, referredBy: { $in: mediatorIds } } },
+        { $group: { _id: '$referredBy', count: { $sum: 1 } } },
+      ]),
+      Property.aggregate([
+        { $match: { mediator: { $in: mediatorIds } } },
+        { $group: { _id: '$mediator', count: { $sum: 1 } } },
+      ]),
+      Property.aggregate([
+        { $match: { seller: { $in: sellerIds } } },
+        { $group: { _id: '$seller', count: { $sum: 1 } } },
+      ]),
+    ]);
+
+    const medSellerMap = {};
+    medSellerCounts.forEach((sc) => {
+      medSellerMap[sc._id.toString()] = sc.count;
+    });
+
+    const medPropertyMap = {};
+    medPropertyCounts.forEach((pc) => {
+      medPropertyMap[pc._id.toString()] = pc.count;
+    });
+
+    const mediators = mediatorsDocs.map((m) => {
+      const doc = m.toObject ? m.toObject() : { ...m };
+      doc.referredSellersCount = medSellerMap[m._id.toString()] || 0;
+      doc.propertyListingsCount = medPropertyMap[m._id.toString()] || 0;
+      return doc;
+    });
+
+    const sellerPropMap = {};
+    sellerPropertyCounts.forEach((pc) => {
+      sellerPropMap[pc._id.toString()] = pc.count;
+    });
+
+    const sellers = sellersDocs.map((s) => {
+      const doc = s.toObject ? s.toObject() : { ...s };
+      doc.propertyCount = sellerPropMap[s._id.toString()] || 0;
+      doc.isUnassigned = !s.referredBy;
+      doc.managementLabel = s.referredBy
+        ? `Referred Mediator: ${s.referredBy.name} (${s.referredBy.referralCode || 'N/A'})`
+        : 'Directly managed by Super Admin';
+      return doc;
+    });
+
+    // Format properties
+    const properties = (propertiesDocs || []).map((prop) => {
+      const p = prop.toObject ? prop.toObject() : { ...prop };
+      if (!p.propertyId || p.propertyId.startsWith('RTN-PROP-')) {
+        p.propertyId = `RETN-PROP-${p._id.toString().slice(-6).toUpperCase()}`;
+      }
+      return p;
+    });
+
+    const promotionSettings = rawPromoSettings || {};
+    const pageSettings = rawPageSettings || { key: 'payment_terms' };
+
+    const bootstrapData = {
+      stats,
+      mediators,
+      sellers,
+      plans,
+      transactions,
+      pendingSubscriptions,
+      verifications,
+      reviews,
+      contacts,
+      clients,
+      blogs,
+      faqs,
+      promotions,
+      promotionSettings,
+      properties,
+      pageSettings,
+    };
+
+    adminBootstrapCache = bootstrapData;
+    adminBootstrapCacheTime = Date.now();
+
+    return sendSuccess(res, 'Admin bootstrap data loaded successfully', bootstrapData);
   } catch (error) {
     next(error);
   }
@@ -481,8 +760,45 @@ const updateSeller = async (req, res, next) => {
  */
 const getSubscriptionPlans = async (req, res, next) => {
   try {
+    await ensureDefaultPlans();
     const plans = await SubscriptionPlan.find().sort({ order: 1 });
     return sendSuccess(res, 'Subscription plans retrieved', plans);
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Create New Subscription Plan
+ * @route   POST /api/admin/subscriptions/plans
+ * @access  Private (SUPER_ADMIN)
+ */
+const createSubscriptionPlan = async (req, res, next) => {
+  try {
+    const { name, desc, monthlyPrice, annualPrice, popular, features, order, isActive } = req.body;
+
+    if (!name || !String(name).trim()) {
+      return sendError(res, 'Plan name is required', 400);
+    }
+
+    const existing = await SubscriptionPlan.findOne({ name: String(name).trim() });
+    if (existing) {
+      return sendError(res, 'A subscription plan with this name already exists', 400);
+    }
+
+    const totalPlans = await SubscriptionPlan.countDocuments();
+    const plan = await SubscriptionPlan.create({
+      name: String(name).trim(),
+      desc: desc !== undefined ? String(desc).trim() : 'Mediator subscription plan',
+      monthlyPrice: Math.max(0, Number(monthlyPrice) || 0),
+      annualPrice: Math.max(0, Number(annualPrice) || 0),
+      popular: Boolean(popular),
+      features: Array.isArray(features) ? features : [],
+      order: order !== undefined && order !== '' ? Number(order) : totalPlans + 1,
+      isActive: isActive !== undefined ? Boolean(isActive) : true,
+    });
+
+    return sendSuccess(res, 'New subscription plan created successfully!', plan, 201);
   } catch (error) {
     next(error);
   }
@@ -495,7 +811,7 @@ const getSubscriptionPlans = async (req, res, next) => {
  */
 const updateSubscriptionPlan = async (req, res, next) => {
   try {
-    const { name, desc, monthlyPrice, annualPrice, popular, features, isActive } = req.body;
+    const { name, desc, monthlyPrice, annualPrice, popular, features, order, isActive } = req.body;
 
     const plan = await SubscriptionPlan.findById(req.params.id);
     if (!plan) {
@@ -508,11 +824,29 @@ const updateSubscriptionPlan = async (req, res, next) => {
     if (annualPrice !== undefined) plan.annualPrice = Number(annualPrice);
     if (popular !== undefined) plan.popular = Boolean(popular);
     if (features !== undefined) plan.features = features;
+    if (order !== undefined && order !== '') plan.order = Number(order);
     if (isActive !== undefined) plan.isActive = Boolean(isActive);
 
     await plan.save();
 
     return sendSuccess(res, 'Subscription plan updated successfully. Updated prices will reflect on frontend pricing page.', plan);
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Delete Subscription Plan
+ * @route   DELETE /api/admin/subscriptions/plans/:id
+ * @access  Private (SUPER_ADMIN)
+ */
+const deleteSubscriptionPlan = async (req, res, next) => {
+  try {
+    const deleted = await SubscriptionPlan.findByIdAndDelete(req.params.id);
+    if (!deleted) {
+      return sendError(res, 'Subscription plan not found', 404);
+    }
+    return sendSuccess(res, 'Subscription plan deleted successfully');
   } catch (error) {
     next(error);
   }
@@ -527,7 +861,6 @@ const getSubscriptionTransactions = async (req, res, next) => {
   try {
     // Auto-sync any paid property listings into transactions if not yet recorded
     try {
-      const Property = require('../models/Property');
       const paidProperties = await Property.find({ 'listingPayment.isPaid': true })
         .populate('seller', 'name email role')
         .lean();
@@ -547,7 +880,7 @@ const getSubscriptionTransactions = async (req, res, next) => {
               amountPaid: prop.listingPayment?.amountPaid || 99,
               currency: 'INR',
               transactionStatus: 'success',
-              paymentMethod: 'Cashfree Online / UPI',
+              paymentMethod: 'Razorpay Online / UPI',
               transactionId: txnId,
               property: prop._id,
               propertyTitle: prop.title || prop.plotName || 'Property Listing',
@@ -622,7 +955,8 @@ const getMediatorVerifications = async (req, res, next) => {
       if (req.query.status === 'verified') {
         query.isVerified = true;
       } else if (req.query.status === 'pending') {
-        query.verificationStatus = 'pending';
+        query.isVerified = false;
+        query.verificationStatus = { $in: ['pending', 'unverified'] };
       } else if (req.query.status === 'rejected') {
         query.verificationStatus = 'rejected';
       } else if (req.query.status === 'unverified') {
@@ -1000,8 +1334,6 @@ const updateAdminProfile = async (req, res, next) => {
 // PROPERTY MANAGEMENT (Platform-wide)
 // ============================================================================
 
-const mongoose = require('mongoose');
-
 const getAllProperties = async (req, res, next) => {
   try {
     const page = parseInt(req.query.page, 10) || 1;
@@ -1064,6 +1396,172 @@ const getAllProperties = async (req, res, next) => {
       page,
       limit
     );
+  } catch (error) {
+    next(error);
+  }
+};
+
+const createProperty = async (req, res, next) => {
+  try {
+    const {
+      title,
+      description,
+      propertyType,
+      purpose,
+      price,
+      address,
+      city,
+      state,
+      district,
+      beds,
+      baths,
+      sqft,
+      landArea,
+      landUnit,
+      amenities,
+      images,
+      status,
+      videoUrl,
+      floorPlanUrl,
+      showMap,
+      showCalculator,
+      sellerId,
+      seller: bodySeller,
+      floorNo,
+      totalFloors,
+      furnishing,
+      roadWidth,
+      facingDirection,
+      approvalStatus,
+      priceNegotiable,
+      cornerPlot,
+      gatedCommunity,
+      waterAvailable,
+      electricityAvailable,
+      ownerName,
+      contactPhone,
+      locality,
+    } = req.body;
+
+    if (!title || !propertyType || !purpose || !price || !address) {
+      return sendError(res, 'Please provide all required property details', 400);
+    }
+
+    if (!images || !Array.isArray(images) || images.length === 0) {
+      return sendError(res, 'Please upload at least one property photo', 400);
+    }
+
+    // Determine seller: prioritize specified sellerId/seller, otherwise assign to current admin user
+    const targetSellerId = sellerId || bodySeller || req.user._id;
+
+    // Determine mediator if targetSeller is referred by someone
+    let mediatorId = null;
+    try {
+      const sellerDoc = await User.findById(targetSellerId).select('referredBy');
+      if (sellerDoc && sellerDoc.referredBy) {
+        mediatorId = sellerDoc.referredBy;
+      }
+    } catch {
+      // Continue if lookup fails
+    }
+
+    const amenitiesArr = Array.isArray(amenities)
+      ? amenities
+      : typeof amenities === 'string' && amenities.trim()
+      ? amenities.split(',').map((a) => a.trim()).filter(Boolean)
+      : [];
+
+    const isPlotOrLand = ['Plot', 'Land', 'Agricultural Land', 'Residential Plot'].includes(propertyType);
+    const isOfficeOrCommercial = ['Commercial', 'Office', 'Office Space'].includes(propertyType);
+
+    const propertyData = {
+      title: title.trim(),
+      description: description ? description.trim() : '',
+      propertyType,
+      purpose,
+      price: Number(price),
+      address: address.trim(),
+      city: (city && city.trim()) || 'Chennai',
+      state: (state && state.trim()) || 'Tamil Nadu',
+      district: district ? district.trim() : '',
+      locality: locality ? locality.trim() : address.trim(),
+      ownerName: ownerName ? ownerName.trim() : '',
+      contactPhone: contactPhone ? contactPhone.trim() : '',
+      beds: isPlotOrLand || isOfficeOrCommercial ? 0 : (Number(beds) || 0),
+      baths: isPlotOrLand ? 0 : (Number(baths) || 0),
+      sqft: isPlotOrLand ? 0 : (Number(sqft) || 0),
+      landArea: isPlotOrLand ? (Number(landArea) || 0) : 0,
+      landUnit: isPlotOrLand ? (landUnit || 'sqft') : 'sqft',
+      floorNo: floorNo ? String(floorNo).trim() : '',
+      totalFloors: totalFloors ? String(totalFloors).trim() : '',
+      furnishing: furnishing ? String(furnishing).trim() : '',
+      roadWidth: roadWidth || '',
+      facingDirection: facingDirection || 'East',
+      approvalStatus: approvalStatus || '',
+      priceNegotiable: priceNegotiable || 'Yes',
+      cornerPlot: Boolean(cornerPlot),
+      gatedCommunity: Boolean(gatedCommunity),
+      waterAvailable: Boolean(waterAvailable),
+      electricityAvailable: Boolean(electricityAvailable),
+      amenities: amenitiesArr,
+      images,
+      status: status || 'available',
+      videoUrl: videoUrl ? videoUrl.trim() : '',
+      floorPlanUrl: floorPlanUrl ? floorPlanUrl.trim() : '',
+      showMap: showMap !== undefined ? showMap : true,
+      showCalculator: showCalculator !== undefined ? showCalculator : true,
+      seller: targetSellerId,
+      mediator: mediatorId,
+    };
+
+    const property = await Property.create(propertyData);
+
+    const populatedProperty = await Property.findById(property._id)
+      .populate('seller', 'name email phone role referralCode isVerified profile')
+      .populate('mediator', 'name email phone referralCode isVerified profile');
+
+    const p = populatedProperty.toObject();
+    if (!p.propertyId || p.propertyId.startsWith('RTN-PROP-')) {
+      p.propertyId = `RETN-PROP-${p._id.toString().slice(-6).toUpperCase()}`;
+    }
+
+    return sendSuccess(res, 'Property listing created successfully', p, 201);
+  } catch (error) {
+    next(error);
+  }
+};
+
+const updateProperty = async (req, res, next) => {
+  try {
+    const property = await Property.findById(req.params.id);
+    if (!property) {
+      return sendError(res, 'Property listing not found', 404);
+    }
+    const updateData = { ...req.body };
+    if (updateData.price !== undefined && updateData.price !== null) {
+      updateData.price = Number(updateData.price);
+      updateData.priceFormatted = `₹ ${Number(updateData.price).toLocaleString('en-IN')}`;
+    }
+    if (updateData.city && !updateData.district) {
+      updateData.district = updateData.city;
+    }
+    if (updateData.sellerId) {
+      updateData.seller = updateData.sellerId;
+    }
+    const updatedProperty = await Property.findByIdAndUpdate(
+      req.params.id,
+      { $set: updateData },
+      { new: true, runValidators: true }
+    )
+      .populate('seller', 'name email phone role referralCode isVerified profile')
+      .populate('mediator', 'name email phone referralCode isVerified profile');
+
+    const p = updatedProperty.toObject();
+    if (!p.propertyId || p.propertyId.startsWith('RTN-PROP-')) {
+      p.propertyId = `RETN-PROP-${p._id.toString().slice(-6).toUpperCase()}`;
+    }
+
+    return sendSuccess(res, 'Property updated successfully', p);
   } catch (error) {
     next(error);
   }
@@ -1236,9 +1734,188 @@ const updatePromotionSettings = async (req, res, next) => {
   }
 };
 
+/**
+ * @desc    Get Dynamic Page Content / Policies (e.g., Payment Terms & Conditions)
+ * @route   GET /api/admin/settings/pages
+ * @access  Private (SUPER_ADMIN)
+ */
+const getPageSettings = async (req, res, next) => {
+  try {
+    const key = req.query.key || 'payment_terms';
+    let setting = await PageSetting.findOne({ key });
+    if (!setting) {
+      setting = await PageSetting.create({ key });
+    }
+    return sendSuccess(res, 'Page settings retrieved successfully', setting);
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Update Dynamic Page Content / Policies (e.g., Payment Terms & Conditions)
+ * @route   PUT /api/admin/settings/pages
+ * @access  Private (SUPER_ADMIN)
+ */
+const updatePageSettings = async (req, res, next) => {
+  try {
+    const { key = 'payment_terms', title, subtitle, content } = req.body;
+    let setting = await PageSetting.findOne({ key });
+    if (!setting) {
+      setting = new PageSetting({ key });
+    }
+    if (title !== undefined) setting.title = title.trim();
+    if (subtitle !== undefined) setting.subtitle = subtitle.trim();
+    if (content !== undefined) setting.content = content.trim();
+    setting.lastUpdated = new Date();
+    await setting.save();
+    return sendSuccess(res, 'Page settings and terms saved successfully', setting);
+  } catch (error) {
+    next(error);
+  }
+};
+
+// ============================================================================
+// EMPLOYEE & STAFF ACCOUNT MANAGEMENT (SUPER_ADMIN ONLY)
+// ============================================================================
+
+/**
+ * @desc    Get all Employee accounts
+ * @route   GET /api/admin/employees
+ * @access  Private (SUPER_ADMIN)
+ */
+const getEmployees = async (req, res, next) => {
+  try {
+    const employees = await User.find({ role: ROLES.EMPLOYEE })
+      .select('-password')
+      .sort({ createdAt: -1 });
+
+    return sendSuccess(res, 'Employee accounts retrieved successfully', employees);
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Create a new Employee account
+ * @route   POST /api/admin/employees
+ * @access  Private (SUPER_ADMIN)
+ */
+const createEmployee = async (req, res, next) => {
+  try {
+    const { name, email, phone, password } = req.body;
+
+    if (!name || !name.trim()) {
+      return sendError(res, 'Employee full name is required', 400);
+    }
+    if (!email || !email.trim()) {
+      return sendError(res, 'Employee email address is required', 400);
+    }
+    if (!password || password.length < 6) {
+      return sendError(res, 'Password must be at least 6 characters long', 400);
+    }
+
+    const cleanEmail = email.toLowerCase().trim();
+    const existing = await User.findOne({ email: cleanEmail });
+    if (existing) {
+      return sendError(res, 'An account with this email address already exists', 409);
+    }
+
+    const newEmployee = await User.create({
+      name: name.trim(),
+      email: cleanEmail,
+      phone: phone ? phone.trim() : '',
+      password,
+      role: ROLES.EMPLOYEE,
+      isActive: true,
+      profile: {
+        city: 'Tamil Nadu',
+        state: 'Tamil Nadu',
+      },
+    });
+
+    const safeEmployee = newEmployee.toJSON();
+    return sendSuccess(res, 'Employee account created successfully', safeEmployee, 201);
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Update / Reset Employee Password (Super Admin)
+ * @route   PUT /api/admin/employees/:id/password
+ * @access  Private (SUPER_ADMIN)
+ */
+const updateEmployeePassword = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const { newPassword } = req.body;
+
+    if (!newPassword || newPassword.length < 6) {
+      return sendError(res, 'New password must be at least 6 characters long', 400);
+    }
+
+    const employee = await User.findOne({ _id: id, role: ROLES.EMPLOYEE });
+    if (!employee) {
+      return sendError(res, 'Employee account not found', 404);
+    }
+
+    employee.password = newPassword; // Pre-save hook hashes the password
+    await employee.save();
+
+    return sendSuccess(res, `Password updated successfully for ${employee.name}`);
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Toggle Employee Status (Active / Inactive)
+ * @route   PUT /api/admin/employees/:id/status
+ * @access  Private (SUPER_ADMIN)
+ */
+const updateEmployeeStatus = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const { isActive } = req.body;
+
+    const employee = await User.findOne({ _id: id, role: ROLES.EMPLOYEE });
+    if (!employee) {
+      return sendError(res, 'Employee account not found', 404);
+    }
+
+    employee.isActive = Boolean(isActive);
+    await employee.save();
+
+    return sendSuccess(res, `Employee status updated to ${employee.isActive ? 'Active' : 'Inactive'}`, employee.toJSON());
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Delete Employee account
+ * @route   DELETE /api/admin/employees/:id
+ * @access  Private (SUPER_ADMIN)
+ */
+const deleteEmployee = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const employee = await User.findOneAndDelete({ _id: id, role: ROLES.EMPLOYEE });
+    if (!employee) {
+      return sendError(res, 'Employee account not found', 404);
+    }
+
+    return sendSuccess(res, 'Employee account deleted successfully');
+  } catch (error) {
+    next(error);
+  }
+};
+
 module.exports = {
   // 1. Dashboard
   getAdminStats,
+  getAdminBootstrap,
 
   // 2. Mediators
   getAllMediators,
@@ -1254,7 +1931,9 @@ module.exports = {
 
   // 4. Subscriptions
   getSubscriptionPlans,
+  createSubscriptionPlan,
   updateSubscriptionPlan,
+  deleteSubscriptionPlan,
   getSubscriptionTransactions,
 
   // 5. Verifications
@@ -1293,6 +1972,8 @@ module.exports = {
 
   // Properties & Promotions
   getAllProperties,
+  createProperty,
+  updateProperty,
   deleteProperty,
   getAllPromotionRequests,
   updatePromotionRequestStatus,
@@ -1310,6 +1991,17 @@ module.exports = {
 
   // 8. Analytics
   getAdminAnalytics,
+
+  // 9. Page Settings & Terms
+  getPageSettings,
+  updatePageSettings,
+
+  // 10. Employee / Staff Management
+  getEmployees,
+  createEmployee,
+  updateEmployeePassword,
+  updateEmployeeStatus,
+  deleteEmployee,
 };
 
 /**

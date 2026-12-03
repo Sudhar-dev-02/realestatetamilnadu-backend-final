@@ -1,4 +1,42 @@
 const mongoose = require('mongoose');
+const fs = require('fs');
+const path = require('path');
+
+const uploadPropertiesDir = path.join(__dirname, '../uploads/properties');
+if (!fs.existsSync(uploadPropertiesDir)) {
+  fs.mkdirSync(uploadPropertiesDir, { recursive: true, mode: 0o755 });
+}
+
+function processImageString(imgStr) {
+  if (!imgStr || typeof imgStr !== 'string') return null;
+  let clean = imgStr.trim().replace(/\\/g, '/');
+  if (!clean || clean.startsWith('blob:')) return null;
+
+  // Normalize any dev host leaks like http://localhost:5000/uploads/... to /uploads/...
+  clean = clean.replace(/^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?\/(?:api\/)?uploads\//i, '/uploads/');
+
+  // Convert Base64 data URL to actual physical image on disk to prevent database bloat and memory leaks
+  if (clean.startsWith('data:image/')) {
+    try {
+      const match = clean.match(/^data:image\/([a-zA-Z0-9+]+);base64,(.+)$/);
+      if (match) {
+        let ext = match[1].toLowerCase();
+        if (ext === 'jpeg') ext = 'jpg';
+        if (ext === 'svg+xml') ext = 'svg';
+        const base64Data = match[2];
+        const buffer = Buffer.from(base64Data, 'base64');
+        const filename = `prop_b64_${Date.now()}_${Math.round(Math.random() * 1e9)}.${ext}`;
+        const filePath = path.join(uploadPropertiesDir, filename);
+        fs.writeFileSync(filePath, buffer, { mode: 0o644 });
+        clean = `/uploads/properties/${filename}`;
+      }
+    } catch (err) {
+      console.error('Failed to convert base64 image to file in Property model hook:', err.message);
+    }
+  }
+
+  return clean;
+}
 
 const PROPERTY_TYPES = [
   'House',
@@ -175,6 +213,21 @@ const PropertySchema = new mongoose.Schema(
       enum: LAND_UNITS,
       default: 'sqft',
     },
+    floorNo: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    totalFloors: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    furnishing: {
+      type: String,
+      trim: true,
+      default: '',
+    },
     amenities: {
       type: [String],
       default: [],
@@ -267,6 +320,14 @@ const PropertySchema = new mongoose.Schema(
       type: Boolean,
       default: true,
     },
+    viewsCount: {
+      type: Number,
+      default: 0,
+    },
+    lastVisitedAt: {
+      type: Date,
+      default: null,
+    },
     // Property-specific reviews
     reviews: {
       type: [
@@ -285,6 +346,31 @@ const PropertySchema = new mongoose.Schema(
     timestamps: true,
   }
 );
+
+// Deduplicate, sanitize, and convert base64 images before validation
+PropertySchema.pre('validate', function (next) {
+  if (this.images && Array.isArray(this.images)) {
+    const cleaned = [];
+    const seen = new Set();
+    for (const raw of this.images) {
+      const processed = processImageString(raw);
+      if (processed && !seen.has(processed)) {
+        seen.add(processed);
+        cleaned.push(processed);
+      }
+    }
+    this.images = cleaned;
+  }
+
+  if (this.floorPlanUrl && typeof this.floorPlanUrl === 'string' && this.floorPlanUrl.startsWith('data:image/')) {
+    const processedFloor = processImageString(this.floorPlanUrl);
+    if (processedFloor) {
+      this.floorPlanUrl = processedFloor;
+    }
+  }
+
+  next();
+});
 
 // Format price string if not explicitly set
 PropertySchema.pre('save', async function (next) {
@@ -326,6 +412,7 @@ PropertySchema.index({ 'topListing.isActive': -1, 'topListing.scope': -1, create
 PropertySchema.index({ city: 1, status: 1 });
 PropertySchema.index({ seller: 1, createdAt: -1 });
 PropertySchema.index({ mediator: 1, createdAt: -1 });
+PropertySchema.index({ status: 1, createdAt: -1 });
 
 module.exports = {
   Property: mongoose.model('Property', PropertySchema),

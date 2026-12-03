@@ -1,226 +1,211 @@
-const https = require('https');
+const crypto = require('crypto');
+const Razorpay = require('razorpay');
 const { Property } = require('../models/Property');
 const PromotionRequest = require('../models/PromotionRequest');
 const { sendSuccess, sendError } = require('../utils/apiResponse');
 
-// Cashfree Credentials & Config
-// NOTE: Never hardcode live keys in source. Configure them in backend/.env
-const CASHFREE_APP_ID = (process.env.CASHFREE_APP_ID || '').trim();
-const CASHFREE_SECRET_KEY = (process.env.CASHFREE_SECRET_KEY || '').trim();
+// Razorpay Credentials & Configuration
+const RAZORPAY_KEY_ID = (process.env.RAZORPAY_KEY_ID || '').trim();
+const RAZORPAY_KEY_SECRET = (process.env.RAZORPAY_KEY_SECRET || '').trim();
 
 /**
- * The Cashfree credentials themselves identify their environment:
- *   TEST... app id  /  cfsk_ma_test_... secret  -> sandbox.cashfree.com
- *   cfsk_ma_prod_... secret                     -> api.cashfree.com
- * Sending sandbox credentials to the live host makes Cashfree reply
- *   HTTP 401 { "message": "authentication Failed", "type": "authentication_error" }
- * Therefore the credentials win over a mis-configured CASHFREE_ENV, and the
- * mismatch is logged once at boot instead of surfacing as a 500 on checkout.
+ * Validate configuration at startup
  */
-const resolveCashfreeEnv = () => {
-  const configured = (process.env.CASHFREE_ENV || '').trim().toUpperCase();
-  const isTestCredential = /^TEST/i.test(CASHFREE_APP_ID) || /_test_/i.test(CASHFREE_SECRET_KEY);
-  const isLiveCredential = /_prod_/i.test(CASHFREE_SECRET_KEY);
-
-  if (isTestCredential && !isLiveCredential) return 'SANDBOX';
-  if (isLiveCredential && !isTestCredential) return 'PRODUCTION';
-
-  return configured === 'SANDBOX' || configured === 'TEST' ? 'SANDBOX' : 'PRODUCTION';
+const isRazorpayConfigured = () => {
+  return Boolean(
+    RAZORPAY_KEY_ID &&
+    RAZORPAY_KEY_SECRET &&
+    !RAZORPAY_KEY_ID.includes('placeholder') &&
+    !RAZORPAY_KEY_SECRET.includes('placeholder')
+  );
 };
 
-const CASHFREE_ENV = resolveCashfreeEnv();
-
-const CASHFREE_HOST = CASHFREE_ENV === 'PRODUCTION' ? 'api.cashfree.com' : 'sandbox.cashfree.com';
-
-// Validate the configuration at boot instead of failing with a vague 500 at checkout time.
-const CONFIGURED_CASHFREE_ENV = (process.env.CASHFREE_ENV || '').trim().toUpperCase().replace('TEST', 'SANDBOX');
-if (!CASHFREE_APP_ID || !CASHFREE_SECRET_KEY) {
+if (!isRazorpayConfigured()) {
   console.warn(
-    '[Cashfree] CASHFREE_APP_ID / CASHFREE_SECRET_KEY are missing in backend/.env - online payments will be rejected until they are configured.'
+    '[Razorpay] RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET are missing or set to placeholder in backend/.env. Online payments will require valid keys.'
   );
-} else if (CONFIGURED_CASHFREE_ENV && CONFIGURED_CASHFREE_ENV !== CASHFREE_ENV) {
-  console.warn(
-    `[Cashfree] CASHFREE_ENV="${process.env.CASHFREE_ENV}" does not match the supplied credentials. ` +
-    `Using ${CASHFREE_ENV} (${CASHFREE_HOST}) to avoid "authentication Failed" errors.`
-  );
-}
-
-class CashfreeConfigError extends Error {
-  constructor(message) {
-    super(message);
-    this.name = 'CashfreeConfigError';
-    this.statusCode = 503;
-  }
+} else {
+  console.log(`[Razorpay] Configured with Key ID: ${RAZORPAY_KEY_ID.slice(0, 8)}... (${RAZORPAY_KEY_ID.startsWith('rzp_live') ? 'LIVE' : 'TEST'} mode)`);
 }
 
 /**
- * Throws when the gateway credentials are absent so callers can answer 503
- * with an actionable message rather than a generic internal error.
+ * Singleton / Instance getter for Razorpay
  */
-const assertCashfreeConfigured = () => {
-  if (!CASHFREE_APP_ID || !CASHFREE_SECRET_KEY) {
-    throw new CashfreeConfigError(
-      'Online payment gateway is not configured on the server. Please set CASHFREE_APP_ID and CASHFREE_SECRET_KEY in backend/.env.'
+const getRazorpayInstance = () => {
+  if (!isRazorpayConfigured()) {
+    throw new Error(
+      'Razorpay payment gateway is not configured on the server. Please set valid RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in backend/.env.'
     );
   }
-};
-
-/**
- * Converts a Cashfree error payload into an actionable Error for the client.
- */
-const buildCashfreeError = (statusCode, parsed) => {
-  const payload = parsed && typeof parsed === 'object' ? parsed : {};
-  const message = payload.message || payload.code || `Cashfree API returned HTTP ${statusCode}`;
-  const isAuthenticationFailure =
-    statusCode === 401 ||
-    statusCode === 403 ||
-    payload.type === 'authentication_error' ||
-    /authentication\s*failed/i.test(String(message));
-
-  if (isAuthenticationFailure) {
-    return new Error(
-      `Cashfree authentication failed (HTTP ${statusCode}) on the ${CASHFREE_ENV} gateway. ` +
-      `Make sure CASHFREE_APP_ID and CASHFREE_SECRET_KEY in backend/.env belong to the same Cashfree environment (${CASHFREE_HOST}) ` +
-      `and that CASHFREE_ENV=${CASHFREE_ENV}.`
-    );
-  }
-
-  return new Error(message);
-};
-
-
-/**
- * Helper to make HTTPS requests to Cashfree API
- */
-const cashfreeApiRequest = (path, method = 'GET', postData = null) => {
-  return new Promise((resolve, reject) => {
-    try {
-      assertCashfreeConfigured();
-    } catch (configError) {
-      return reject(configError);
-    }
-
-    const dataString = postData ? JSON.stringify(postData) : '';
-    const options = {
-      hostname: CASHFREE_HOST,
-      port: 443,
-      path: path,
-      method: method,
-      timeout: 10000, // 10 seconds timeout to prevent hanging connections
-      headers: {
-        'Content-Type': 'application/json',
-        'x-client-id': CASHFREE_APP_ID,
-        'x-client-secret': CASHFREE_SECRET_KEY,
-        'x-api-version': '2023-08-01',
-      },
-    };
-
-    if (postData) {
-      options.headers['Content-Length'] = Buffer.byteLength(dataString);
-    }
-
-    const req = https.request(options, (res) => {
-      let body = '';
-      res.on('data', (chunk) => {
-        body += chunk;
-      });
-      res.on('end', () => {
-        try {
-          const parsed = JSON.parse(body);
-          if (res.statusCode >= 200 && res.statusCode < 300) {
-            resolve(parsed);
-          } else {
-            console.error(`Cashfree API Error [${method} ${path}] HTTP ${res.statusCode}:`, parsed);
-            reject(buildCashfreeError(res.statusCode, parsed));
-          }
-        } catch (e) {
-          console.error('Cashfree Parse Error:', body);
-          reject(new Error(`Failed to parse Cashfree response: ${e.message}`));
-        }
-      });
-    });
-
-    req.on('timeout', () => {
-      req.destroy(new Error('Cashfree payment gateway request timed out after 10 seconds'));
-    });
-
-    req.on('error', (err) => {
-      console.error('Cashfree Request Error:', err);
-      reject(err);
-    });
-
-    if (postData) {
-      req.write(dataString);
-    }
-    req.end();
+  return new Razorpay({
+    key_id: RAZORPAY_KEY_ID,
+    key_secret: RAZORPAY_KEY_SECRET,
   });
 };
 
 /**
- * @desc    Create Cashfree Payment Order
- * @route   POST /api/payment/create-order
- * @access  Private
+ * Verify Razorpay HMAC SHA256 Signature
  */
-const createCashfreeOrder = async (req, res, next) => {
+const verifyRazorpaySignature = (orderId, paymentId, signature) => {
+  if (!orderId || !paymentId || !signature || !RAZORPAY_KEY_SECRET) {
+    return false;
+  }
   try {
-    const { amount = 299, category = 'TOP_LISTING' } = req.body;
-    const user = req.user;
-
-    const orderId = `order_${category.toLowerCase()}_${Date.now()}_${Math.floor(1000 + Math.random() * 9000)}`;
-
-    // Ensure valid phone number for Cashfree
-    let rawPhone = user.phone ? String(user.phone).replace(/\D/g, '') : '';
-    if (rawPhone.length < 10) {
-      rawPhone = '9999999999';
-    } else if (rawPhone.length > 10) {
-      rawPhone = rawPhone.slice(-10);
-    }
-
-    let clientUrl = process.env.CLIENT_URL || 'https://realestatetamilnadu.com';
-    let returnUrl = req.body.returnUrl || `${clientUrl}/seller/dashboard?order_id={order_id}`;
-    if (!returnUrl.includes('{order_id}')) {
-      returnUrl += (returnUrl.includes('?') ? '&' : '?') + 'order_id={order_id}';
-    }
-
-    const payload = {
-      order_id: orderId,
-      order_amount: Number(amount) || 299,
-      order_currency: 'INR',
-      customer_details: {
-        customer_id: user._id.toString(),
-        customer_name: user.name || 'Real Estate Customer',
-        customer_email: user.email || 'customer@realestatetamilnadu.com',
-        customer_phone: rawPhone,
-      },
-      order_meta: {
-        return_url: returnUrl,
-      },
-    };
-
-    const cfResponse = await cashfreeApiRequest('/pg/orders', 'POST', payload);
-
-    return sendSuccess(res, 'Cashfree payment order created successfully', {
-      orderId: cfResponse.order_id,
-      paymentSessionId: cfResponse.payment_session_id,
-      orderAmount: cfResponse.order_amount,
-      orderCurrency: cfResponse.order_currency,
-      environment: CASHFREE_ENV,
-    });
-  } catch (error) {
-    console.error('Error creating Cashfree order:', error.message);
-    return sendError(res, error.message || 'Failed to initialize online payment', error.statusCode || 500);
+    const expectedSignature = crypto
+      .createHmac('sha256', RAZORPAY_KEY_SECRET)
+      .update(`${orderId}|${paymentId}`)
+      .digest('hex');
+    return expectedSignature === signature;
+  } catch (err) {
+    console.error('[Razorpay] Signature verification error:', err.message);
+    return false;
   }
 };
 
 /**
- * @desc    Verify Cashfree Payment & Auto-Approve Promotion
+ * Direct Helper to create an order (usable by propertyController & others)
+ */
+const createRazorpayOrderDirect = async ({ amount, receipt, notes = {} }) => {
+  const rzp = getRazorpayInstance();
+  const amountInPaise = Math.round(Number(amount) * 100);
+
+  const order = await rzp.orders.create({
+    amount: amountInPaise,
+    currency: 'INR',
+    receipt: receipt || `rcpt_${Date.now()}`,
+    payment_capture: 1, // Auto-capture payments upon authorization
+    notes,
+  });
+
+  return {
+    orderId: order.id,
+    keyId: RAZORPAY_KEY_ID,
+    amount: order.amount,
+    orderAmount: Number(amount),
+    orderCurrency: order.currency || 'INR',
+    gateway: 'razorpay',
+    paymentSessionId: order.id,
+    environment: RAZORPAY_KEY_ID.startsWith('rzp_live') ? 'PRODUCTION' : 'SANDBOX',
+  };
+};
+
+/**
+ * Direct Helper to verify payment status (usable by propertyController & others)
+ */
+const verifyRazorpayPaymentDirect = async ({ orderId, paymentId, signature }) => {
+  const rzp = getRazorpayInstance();
+
+  // 1. Signature check (Cryptographic verification via HMAC SHA-256)
+  if (orderId && paymentId && signature) {
+    const signatureValid = verifyRazorpaySignature(orderId, paymentId, signature);
+    if (signatureValid) {
+      // Confirm payment is captured or auto-capture if in authorized state
+      try {
+        const payment = await rzp.payments.fetch(paymentId);
+        if (payment && payment.status === 'authorized') {
+          await rzp.payments.capture(paymentId, payment.amount, 'INR');
+        }
+        return { success: true, txnId: paymentId, payment };
+      } catch (capErr) {
+        // If fetch fails but signature was valid, signature takes priority
+        console.warn('[Razorpay] Signature valid, payment fetch/capture warning:', capErr.message);
+        return { success: true, txnId: paymentId };
+      }
+    }
+  }
+
+  // 2. Fetch payment from Razorpay API directly
+  if (paymentId) {
+    try {
+      const payment = await rzp.payments.fetch(paymentId);
+      if (payment) {
+        // If orderId was specified, ensure it belongs to the same order
+        if (orderId && payment.order_id && payment.order_id !== orderId) {
+          return {
+            success: false,
+            error: `Payment order mismatch. Expected ${orderId}, got ${payment.order_id}`,
+          };
+        }
+
+        if (payment.status === 'captured') {
+          return { success: true, txnId: paymentId, payment };
+        } else if (payment.status === 'authorized') {
+          await rzp.payments.capture(paymentId, payment.amount, 'INR');
+          return { success: true, txnId: paymentId, payment };
+        } else if (payment.status === 'failed') {
+          return {
+            success: false,
+            error:
+              payment.error_description ||
+              payment.error_reason ||
+              'Payment failed or declined by card issuer/bank.',
+          };
+        }
+      }
+    } catch (err) {
+      console.warn('[Razorpay] Direct fetch error:', err.message);
+    }
+  }
+
+  // 3. Fallback: check order status on Razorpay API
+  if (orderId) {
+    try {
+      const order = await rzp.orders.fetch(orderId);
+      if (order && order.status === 'paid') {
+        return { success: true, txnId: orderId, order };
+      }
+    } catch (err) {
+      console.warn('[Razorpay] Direct order fetch error:', err.message);
+    }
+  }
+
+  return { success: false, error: 'Payment signature or status could not be verified on Razorpay.' };
+};
+
+/**
+ * @desc    Create Razorpay Payment Order for Promotions
+ * @route   POST /api/payment/create-order
+ * @access  Private
+ */
+const createPaymentOrder = async (req, res, next) => {
+  try {
+    const { amount = 299, category = 'TOP_LISTING' } = req.body;
+    const user = req.user;
+
+    const receipt = `promo_${category.toLowerCase().slice(0, 10)}_${Date.now()}`;
+    const orderData = await createRazorpayOrderDirect({
+      amount: Number(amount) || 299,
+      receipt,
+      notes: {
+        category,
+        userId: user._id.toString(),
+        userName: user.name || '',
+        userEmail: user.email || '',
+        userPhone: user.phone || '',
+      },
+    });
+
+    return sendSuccess(res, 'Razorpay payment order created successfully', orderData);
+  } catch (error) {
+    console.error('Error creating Razorpay order:', error.message);
+    return sendError(res, error.message || 'Failed to initialize online payment', 500);
+  }
+};
+
+/**
+ * @desc    Verify Razorpay Payment & Auto-Approve Promotion
  * @route   POST /api/payment/verify
  * @access  Private
  */
-const verifyCashfreePayment = async (req, res, next) => {
+const verifyPayment = async (req, res, next) => {
   try {
     const {
-      orderId,
+      orderId: rawOrderId,
+      paymentId: rawPaymentId,
+      signature: rawSignature,
+      razorpay_order_id,
+      razorpay_payment_id,
+      razorpay_signature,
       propertyId,
       topListingScope = 'district_wise',
       selectedDistrict = '',
@@ -232,28 +217,33 @@ const verifyCashfreePayment = async (req, res, next) => {
       socialMediaServices = [],
     } = req.body;
 
-    if (!orderId) {
-      return sendError(res, 'Cashfree Order ID is required for verification', 400);
+    const orderId = razorpay_order_id || rawOrderId;
+    const paymentId = razorpay_payment_id || rawPaymentId;
+    const signature = razorpay_signature || rawSignature;
+
+    if (!orderId && !paymentId) {
+      return sendError(res, 'Razorpay Order ID or Payment ID is required for verification', 400);
     }
 
-    // Verify status directly with Cashfree server
-    const orderDetails = await cashfreeApiRequest(`/pg/orders/${orderId}`, 'GET');
+    const verification = await verifyRazorpayPaymentDirect({ orderId, paymentId, signature });
 
-    if (orderDetails.order_status !== 'PAID') {
-      const isSocialMedia =
-        promotionCategory === 'SOCIAL_MEDIA' ||
-        (orderId && orderId.toLowerCase().includes('social')) ||
-        Boolean(socialMediaPlanId || socialMediaPlanName);
+    const isSocialMedia =
+      promotionCategory === 'SOCIAL_MEDIA' ||
+      (orderId && String(orderId).toLowerCase().includes('social')) ||
+      Boolean(socialMediaPlanId || socialMediaPlanName);
 
-      const actualCategory = isSocialMedia ? 'SOCIAL_MEDIA' : 'TOP_LISTING';
-      const actualType = isSocialMedia ? 'SOCIAL_MEDIA' : 'TOP_LIST_LANDING';
-      
-      let failDurationDays = 7;
-      if (durationPlan === '1_month' || durationPlan === 'month') {
-        failDurationDays = 30;
-      }
-      
-      const existingFailed = await PromotionRequest.findOne({ transactionId: orderId });
+    const actualCategory = isSocialMedia ? 'SOCIAL_MEDIA' : 'TOP_LISTING';
+    const actualType = isSocialMedia ? 'SOCIAL_MEDIA' : 'TOP_LIST_LANDING';
+
+    let durationDays = 7;
+    if (durationPlan === '1_month' || durationPlan === 'month') {
+      durationDays = 30;
+    }
+
+    if (!verification.success) {
+      // Record failed payment attempt
+      const failTxnId = paymentId || orderId || `FAIL_${Date.now()}`;
+      const existingFailed = await PromotionRequest.findOne({ transactionId: failTxnId });
       if (!existingFailed) {
         try {
           await PromotionRequest.create({
@@ -263,53 +253,31 @@ const verifyCashfreePayment = async (req, res, next) => {
             topListingScope: actualCategory === 'TOP_LISTING' ? (topListingScope === 'overall' ? 'overall' : 'district_wise') : undefined,
             selectedDistrict: actualCategory === 'TOP_LISTING' ? (topListingScope === 'overall' ? '' : selectedDistrict) : undefined,
             durationPlan: durationPlan === '1_month' ? '1_month' : '1_week',
-            durationDays: actualCategory === 'SOCIAL_MEDIA' ? 0 : failDurationDays,
+            durationDays: actualCategory === 'SOCIAL_MEDIA' ? 0 : durationDays,
             socialMediaPlanId: isSocialMedia ? socialMediaPlanId : undefined,
             socialMediaPlanName: isSocialMedia ? socialMediaPlanName : undefined,
             socialMediaServices: isSocialMedia ? socialMediaServices : [],
             property: propertyId || null,
-            amountPaid: Number(orderDetails.order_amount) || Number(amountPaid) || 0,
-            paymentReceipt: 'CASHFREE_ONLINE_PAYMENT_FAILED',
-            transactionId: orderId,
+            amountPaid: Number(amountPaid) || 0,
+            paymentReceipt: 'RAZORPAY_ONLINE_PAYMENT_FAILED',
+            transactionId: failTxnId,
             status: 'failed',
             startDate: null,
             endDate: null,
-            adminNotes: `Payment Unsuccessful: ${orderDetails.order_status}. Property was NOT promoted.`,
+            adminNotes: 'Payment verification failed on Razorpay. Property was NOT promoted.',
           });
         } catch (err) {
           console.warn('Could not record failed promotion payment:', err.message);
         }
       }
 
-      return sendError(res, `Payment is not completed. Status: ${orderDetails.order_status}`, 400);
+      return sendError(res, verification.error || 'Payment verification failed. Please check payment status.', 400);
     }
 
-    // Determine duration in days
-    let durationDays = 7;
-    if (durationPlan === '1_month' || durationPlan === 'month') {
-      durationDays = 30;
-    }
+    const txnId = verification.txnId || paymentId || orderId;
 
-    const startDate = new Date();
-    const endDate = new Date(startDate.getTime() + durationDays * 24 * 60 * 60 * 1000);
-
-    // Extract transaction ID from Cashfree payment details if available
-    let txnId = orderId;
-    try {
-      const paymentsList = await cashfreeApiRequest(`/pg/orders/${orderId}/payments`, 'GET');
-      if (Array.isArray(paymentsList) && paymentsList.length > 0) {
-        const successPayment = paymentsList.find((p) => p.payment_status === 'SUCCESS') || paymentsList[0];
-        if (successPayment && (successPayment.cf_payment_id || successPayment.payment_id)) {
-          txnId = String(successPayment.cf_payment_id || successPayment.payment_id);
-        }
-      }
-    } catch (err) {
-      console.warn('Could not fetch payment details array, using orderId as txnId:', err.message);
-    }
-
-    // Check if a promotion request already exists for this transaction
-    let existingRequest = await PromotionRequest.findOne({ transactionId: txnId });
-
+    // Check if duplicate verification
+    const existingRequest = await PromotionRequest.findOne({ transactionId: txnId });
     if (existingRequest) {
       return sendSuccess(res, 'Payment already verified and promotion activated!', existingRequest);
     }
@@ -321,25 +289,18 @@ const verifyCashfreePayment = async (req, res, next) => {
         return sendError(res, 'Property specified for promotion not found', 404);
       }
 
-      // IDOR Protection: Verify that property belongs to authenticated user or assigned mediator
       const isOwner = targetProperty.seller && targetProperty.seller.toString() === req.user._id.toString();
       const isAssignedMediator = targetProperty.mediator && targetProperty.mediator.toString() === req.user._id.toString();
       const isSuperAdmin = req.user.role === 'SUPER_ADMIN';
 
       if (!isOwner && !isAssignedMediator && !isSuperAdmin) {
-        return sendError(res, 'Access denied: You are not authorized to promote a property that does not belong to your account', 403);
+        return sendError(res, 'Access denied: You are not authorized to promote this property', 403);
       }
     }
 
-    const isSocialMedia =
-      promotionCategory === 'SOCIAL_MEDIA' ||
-      (orderId && orderId.toLowerCase().includes('social')) ||
-      Boolean(socialMediaPlanId || socialMediaPlanName);
+    const startDate = new Date();
+    const endDate = new Date(startDate.getTime() + durationDays * 24 * 60 * 60 * 1000);
 
-    const actualCategory = isSocialMedia ? 'SOCIAL_MEDIA' : 'TOP_LISTING';
-    const actualType = isSocialMedia ? 'SOCIAL_MEDIA' : 'TOP_LIST_LANDING';
-
-    // Auto-approve and create promotion record
     const promotionRequest = new PromotionRequest({
       mediator: req.user._id,
       promotionCategory: actualCategory,
@@ -347,23 +308,22 @@ const verifyCashfreePayment = async (req, res, next) => {
       topListingScope: actualCategory === 'TOP_LISTING' ? (topListingScope === 'overall' ? 'overall' : 'district_wise') : undefined,
       selectedDistrict: actualCategory === 'TOP_LISTING' ? (topListingScope === 'overall' ? '' : (selectedDistrict || (targetProperty ? targetProperty.city : '') || '')) : undefined,
       durationPlan: durationPlan === '1_month' ? '1_month' : '1_week',
-      durationDays,
+      durationDays: actualCategory === 'SOCIAL_MEDIA' ? 0 : durationDays,
       socialMediaPlanId: isSocialMedia ? socialMediaPlanId : undefined,
       socialMediaPlanName: isSocialMedia ? socialMediaPlanName : undefined,
       socialMediaServices: isSocialMedia ? socialMediaServices : [],
       property: propertyId || null,
-      amountPaid: Number(orderDetails.order_amount) || Number(amountPaid) || 299,
-      paymentReceipt: 'CASHFREE_ONLINE_PAYMENT',
+      amountPaid: Number(amountPaid) || 299,
+      paymentReceipt: 'RAZORPAY_ONLINE_PAYMENT',
       transactionId: txnId,
-      status: 'approved', // AUTO APPROVED ON ONLINE PAYMENT SUCCESS
+      status: 'approved',
       startDate,
       endDate,
-      adminNotes: `Auto-approved via Cashfree Online Gateway (${actualCategory}) on ${startDate.toLocaleString('en-IN')}`,
+      adminNotes: `Auto-approved via Razorpay Online Gateway (${actualCategory}) on ${startDate.toLocaleString('en-IN')}`,
     });
 
     await promotionRequest.save();
 
-    // If Top Listing, immediately activate top listing on Property
     if (actualCategory === 'TOP_LISTING' && targetProperty) {
       targetProperty.featured = true;
       targetProperty.topListing = {
@@ -386,13 +346,13 @@ const verifyCashfreePayment = async (req, res, next) => {
 
     return sendSuccess(res, successMessage, populatedRequest, 201);
   } catch (error) {
-    console.error('Error verifying Cashfree payment:', error.message);
-    return sendError(res, error.message || 'Failed to verify payment', error.statusCode || 500);
+    console.error('Error verifying Razorpay payment:', error.message);
+    return sendError(res, error.message || 'Failed to verify payment', 500);
   }
 };
 
 /**
- * @desc    Create Cashfree Payment Order for Subscription Plans
+ * @desc    Create Razorpay Payment Order for Subscription Plans
  * @route   POST /api/payment/create-subscription-order
  * @access  Private
  */
@@ -401,67 +361,42 @@ const createSubscriptionOrder = async (req, res, next) => {
     const { amount = 99, planId = 'seller_premium_monthly', billingCycle = 'monthly' } = req.body;
     const user = req.user;
 
-    const orderId = `sub_order_${(user.role || 'user').toLowerCase()}_${Date.now()}_${Math.floor(1000 + Math.random() * 9000)}`;
-
-    let rawPhone = user.phone ? String(user.phone).replace(/\D/g, '') : '';
-    if (rawPhone.length < 10) {
-      rawPhone = '9999999999';
-    } else if (rawPhone.length > 10) {
-      rawPhone = rawPhone.slice(-10);
-    }
-
-    let clientUrl = process.env.CLIENT_URL || 'https://realestatetamilnadu.com';
-    let returnUrl = req.body.returnUrl;
-    if (!returnUrl) {
-      if (user.role === 'MEDIATOR') {
-        returnUrl = `${clientUrl}/mediator/subscription-plans?order_id={order_id}`;
-      } else {
-        returnUrl = `${clientUrl}/seller/dashboard?order_id={order_id}`;
-      }
-    }
-    if (!returnUrl.includes('{order_id}')) {
-      returnUrl += (returnUrl.includes('?') ? '&' : '?') + 'order_id={order_id}';
-    }
-
-    const payload = {
-      order_id: orderId,
-      order_amount: Number(amount) || 99,
-      order_currency: 'INR',
-      customer_details: {
-        customer_id: user._id.toString(),
-        customer_name: user.name || 'Real Estate Member',
-        customer_email: user.email || 'member@realestatetamilnadu.com',
-        customer_phone: rawPhone,
+    const receipt = `sub_${(user.role || 'user').toLowerCase().slice(0, 6)}_${Date.now()}`;
+    const orderData = await createRazorpayOrderDirect({
+      amount: Number(amount) || 99,
+      receipt,
+      notes: {
+        category: 'SUBSCRIPTION',
+        planId: String(planId),
+        billingCycle: String(billingCycle),
+        userId: user._id.toString(),
+        userName: user.name || '',
+        userEmail: user.email || '',
+        userRole: user.role || 'USER',
       },
-      order_meta: {
-        return_url: returnUrl,
-      },
-    };
-
-    const cfResponse = await cashfreeApiRequest('/pg/orders', 'POST', payload);
-
-    return sendSuccess(res, 'Cashfree subscription payment order created successfully', {
-      orderId: cfResponse.order_id,
-      paymentSessionId: cfResponse.payment_session_id,
-      orderAmount: cfResponse.order_amount,
-      orderCurrency: cfResponse.order_currency,
-      environment: CASHFREE_ENV,
     });
+
+    return sendSuccess(res, 'Razorpay subscription order created successfully', orderData);
   } catch (error) {
-    console.error('Error creating Cashfree subscription order:', error.message);
-    return sendError(res, error.message || 'Failed to initialize online subscription payment', error.statusCode || 500);
+    console.error('Error creating Razorpay subscription order:', error.message);
+    return sendError(res, error.message || 'Failed to initialize subscription payment', 500);
   }
 };
 
 /**
- * @desc    Verify Cashfree Payment & Auto-Activate Subscription
+ * @desc    Verify Razorpay Payment & Auto-Activate Subscription
  * @route   POST /api/payment/verify-subscription
  * @access  Private
  */
 const verifySubscriptionPayment = async (req, res, next) => {
   try {
     const {
-      orderId,
+      orderId: rawOrderId,
+      paymentId: rawPaymentId,
+      signature: rawSignature,
+      razorpay_order_id,
+      razorpay_payment_id,
+      razorpay_signature,
       planId = 'seller_premium_monthly',
       planName,
       billingCycle = 'monthly',
@@ -469,8 +404,12 @@ const verifySubscriptionPayment = async (req, res, next) => {
       amountPaid = 99,
     } = req.body;
 
-    if (!orderId) {
-      return sendError(res, 'Cashfree Order ID is required for subscription verification', 400);
+    const orderId = razorpay_order_id || rawOrderId;
+    const paymentId = razorpay_payment_id || rawPaymentId;
+    const signature = razorpay_signature || rawSignature;
+
+    if (!orderId && !paymentId) {
+      return sendError(res, 'Razorpay Order ID or Payment ID is required for subscription verification', 400);
     }
 
     const { User } = require('../models/User');
@@ -479,78 +418,8 @@ const verifySubscriptionPayment = async (req, res, next) => {
       return sendError(res, 'User not found', 404);
     }
 
-    // Verify status directly with Cashfree server
-    const orderDetails = await cashfreeApiRequest(`/pg/orders/${orderId}`, 'GET');
-
-    if (orderDetails.order_status !== 'PAID') {
-      const SubscriptionTransaction = require('../models/SubscriptionTransaction');
-      const isAnnual = billingCycle === 'annual' || billingCycle === 'yearly' || Number(durationMonths) === 12;
-      let finalPlanName = planName;
-      if (!finalPlanName && planId) {
-        try {
-          const SubscriptionPlan = require('../models/SubscriptionPlan');
-          const dbPlan = await SubscriptionPlan.findById(planId);
-          if (dbPlan) finalPlanName = isAnnual ? `${dbPlan.name} (1 Year)` : dbPlan.name;
-        } catch (e) {}
-      }
-      if (!finalPlanName) {
-        if (planId === 'starter' || (typeof planId === 'string' && planId.toLowerCase().includes('starter'))) {
-          finalPlanName = isAnnual ? 'Starter Plan (1 Year)' : 'Starter Plan';
-        } else if (planId === 'growth' || (typeof planId === 'string' && planId.toLowerCase().includes('growth'))) {
-          finalPlanName = isAnnual ? 'Growth Plan (1 Year)' : 'Growth Plan';
-        } else if (planId === 'pro' || (typeof planId === 'string' && planId.toLowerCase().includes('pro'))) {
-          finalPlanName = isAnnual ? 'Pro Plan (1 Year)' : 'Pro Plan';
-        } else if (user.role === 'SELLER') {
-          finalPlanName = isAnnual ? 'Seller Direct Lead Pass (1 Year)' : 'Seller Direct Lead Pass (1 Month)';
-        } else {
-          finalPlanName = isAnnual ? 'Growth Plan (1 Year)' : 'Growth Plan';
-        }
-      }
-
-      const existingTxn = await SubscriptionTransaction.findOne({ transactionId: orderId });
-      if (!existingTxn) {
-        try {
-          await SubscriptionTransaction.create({
-            user: user._id,
-            userName: user.name || 'Member',
-            userRole: user.role || 'USER',
-            userEmail: user.email || '',
-            planName: finalPlanName,
-            billingCycle: billingCycle || 'monthly',
-            amountPaid: Number(orderDetails.order_amount) || Number(amountPaid) || 0,
-            currency: 'INR',
-            transactionStatus: 'failed',
-            paymentMethod: 'Cashfree Online Gateway',
-            transactionId: orderId,
-            purchaseDate: new Date(),
-            notes: `Payment Failed/Cancelled: ${orderDetails.order_status}`,
-          });
-        } catch (err) {
-          console.warn('Non-critical failed subscription log error:', err.message);
-        }
-      }
-
-      const statusNote = orderDetails.order_status === 'ACTIVE'
-        ? 'Payment was cancelled or pending'
-        : `Payment status: ${orderDetails.order_status}`;
-      return sendError(res, `Payment could not be completed (${statusNote}). Please try again.`, 400);
-    }
-
+    const SubscriptionTransaction = require('../models/SubscriptionTransaction');
     const isAnnual = billingCycle === 'annual' || billingCycle === 'yearly' || Number(durationMonths) === 12;
-    const durationDays = isAnnual ? 365 : 30;
-
-    let txnId = orderId;
-    try {
-      const paymentsList = await cashfreeApiRequest(`/pg/orders/${orderId}/payments`, 'GET');
-      if (Array.isArray(paymentsList) && paymentsList.length > 0) {
-        const successPayment = paymentsList.find((p) => p.payment_status === 'SUCCESS') || paymentsList[0];
-        if (successPayment && (successPayment.cf_payment_id || successPayment.payment_id)) {
-          txnId = String(successPayment.cf_payment_id || successPayment.payment_id);
-        }
-      }
-    } catch (err) {
-      console.warn('Could not fetch Cashfree payment details, using orderId as txnId:', err.message);
-    }
 
     let finalPlanName = planName;
     if (!finalPlanName && planId) {
@@ -574,8 +443,50 @@ const verifySubscriptionPayment = async (req, res, next) => {
       }
     }
 
-    const finalAmount = Number(orderDetails.order_amount) || Number(amountPaid) || (isAnnual ? 49990 : 4999);
+    const verification = await verifyRazorpayPaymentDirect({ orderId, paymentId, signature });
+
+    if (!verification.success) {
+      const failTxnId = paymentId || orderId || `FAIL_SUB_${Date.now()}`;
+      try {
+        await SubscriptionTransaction.create({
+          user: user._id,
+          userName: user.name || 'Member',
+          userRole: user.role || 'USER',
+          userEmail: user.email || '',
+          planName: finalPlanName,
+          billingCycle: billingCycle || 'monthly',
+          amountPaid: Number(amountPaid) || 0,
+          currency: 'INR',
+          transactionStatus: 'failed',
+          paymentMethod: 'Razorpay Online Gateway',
+          transactionId: failTxnId,
+          purchaseDate: new Date(),
+          notes: 'Subscription payment verification failed on Razorpay',
+        });
+      } catch (err) {
+        console.warn('Non-critical failed subscription log error:', err.message);
+      }
+      return sendError(res, verification.error || 'Payment verification failed. Please try again.', 400);
+    }
+
+    const txnId = verification.txnId || paymentId || orderId;
+
+    // Idempotency: If this subscription transaction was already recorded as success, return immediately
+    const existingTxn = await SubscriptionTransaction.findOne({
+      transactionId: txnId,
+      transactionStatus: 'success',
+    });
+    if (existingTxn) {
+      return sendSuccess(res, 'Subscription payment already verified and active!', {
+        subscription: user.subscription,
+        user: { _id: user._id, role: user.role, subscription: user.subscription },
+      });
+    }
+
+    const durationDays = isAnnual ? 365 : 30;
+    const finalAmount = Number(amountPaid) || (isAnnual ? 49990 : 4999);
     const now = new Date();
+
     const isCurrentActive =
       user.subscription?.status === 'active' &&
       user.subscription?.endDate &&
@@ -597,15 +508,14 @@ const verifySubscriptionPayment = async (req, res, next) => {
         endDate: newEndDate,
         amountPaid: (user.subscription.amountPaid || 0) + finalAmount,
         transactionId: txnId,
-        paymentReceipt: 'CASHFREE_ONLINE_PAYMENT',
+        paymentReceipt: 'RAZORPAY_ONLINE_PAYMENT',
         submittedAt: now,
-        notes: `${isSamePlan ? 'Renewed' : 'Upgraded to ' + finalPlanName} & Extended seamlessly via Cashfree on ${now.toLocaleString('en-IN')}`,
+        notes: `${isSamePlan ? 'Renewed' : 'Upgraded to ' + finalPlanName} & Extended seamlessly via Razorpay on ${now.toLocaleString('en-IN')}`,
       };
       user.queuedSubscription = undefined;
 
       successMessage = `🎉 Subscription ${isSamePlan ? 'extended' : 'upgraded to ' + finalPlanName} successfully! Your plan is active until ${newEndDate.toLocaleDateString('en-IN')}.`;
     } else {
-      // Immediate activation
       const startDate = now;
       const endDate = new Date(now.getTime() + durationDays * 24 * 60 * 60 * 1000);
 
@@ -618,9 +528,9 @@ const verifySubscriptionPayment = async (req, res, next) => {
         endDate,
         amountPaid: finalAmount,
         transactionId: txnId,
-        paymentReceipt: 'CASHFREE_ONLINE_PAYMENT',
+        paymentReceipt: 'RAZORPAY_ONLINE_PAYMENT',
         submittedAt: now,
-        notes: `Auto-approved via Cashfree Online Gateway on ${now.toLocaleString('en-IN')}`,
+        notes: `Auto-approved via Razorpay Online Gateway on ${now.toLocaleString('en-IN')}`,
       };
 
       if (user.role === 'SELLER') {
@@ -630,7 +540,6 @@ const verifySubscriptionPayment = async (req, res, next) => {
       successMessage = `🎉 Subscription activated successfully! Your ${finalPlanName} is now ACTIVE.`;
     }
 
-    // Save to user subscription history audit
     if (!user.subscriptionHistory) user.subscriptionHistory = [];
     user.subscriptionHistory.push({
       planId: planId || 'pro_mediator',
@@ -647,8 +556,6 @@ const verifySubscriptionPayment = async (req, res, next) => {
 
     await user.save();
 
-    // Create Subscription Transaction audit record for Admin visibility
-    const SubscriptionTransaction = require('../models/SubscriptionTransaction');
     try {
       await SubscriptionTransaction.create({
         user: user._id,
@@ -660,12 +567,12 @@ const verifySubscriptionPayment = async (req, res, next) => {
         amountPaid: finalAmount,
         currency: 'INR',
         transactionStatus: 'success',
-        paymentMethod: 'Cashfree Online Gateway',
+        paymentMethod: 'Razorpay Online Gateway',
         transactionId: txnId,
         purchaseDate: now,
         notes: isCurrentActive && user.subscription?.planId !== planId
           ? `Queued plan: Auto-activates on ${new Date(user.subscription.endDate).toLocaleDateString('en-IN')}`
-          : 'Instant Auto-Activation via Cashfree',
+          : 'Instant Auto-Activation via Razorpay',
       });
     } catch (txnErr) {
       console.warn('Non-critical audit log creation error:', txnErr.message);
@@ -673,18 +580,13 @@ const verifySubscriptionPayment = async (req, res, next) => {
 
     return sendSuccess(res, successMessage, user, 200);
   } catch (error) {
-    console.error('Error verifying Cashfree subscription payment:', error.message);
-    return sendError(res, error.message || 'Failed to verify subscription payment', error.statusCode || 500);
+    console.error('Error verifying Razorpay subscription payment:', error.message);
+    return sendError(res, error.message || 'Failed to verify subscription payment', 500);
   }
 };
 
 /**
- * @desc    Cashfree Webhook Handler
- * @route   POST /api/payment/webhook
- * @access  Public
- */
-/**
- * @desc    Record Failed / Cancelled Payment Attempt (for Admin Info tracking)
+ * @desc    Record Failed / Cancelled Payment Attempt
  * @route   POST /api/payment/record-failed
  * @access  Private
  */
@@ -692,7 +594,7 @@ const recordFailedPayment = async (req, res, next) => {
   try {
     const {
       orderId,
-      category = 'TOP_LISTING', // 'TOP_LISTING' | 'SOCIAL_MEDIA' | 'SUBSCRIPTION'
+      category = 'TOP_LISTING',
       propertyId,
       topListingScope = 'district_wise',
       selectedDistrict = '',
@@ -702,15 +604,24 @@ const recordFailedPayment = async (req, res, next) => {
       socialMediaServices = [],
       amountPaid = 0,
       reason = 'Payment was cancelled or failed by user',
+      errorCode = '',
+      errorSource = '',
+      errorStep = '',
       planId = '',
       planName = '',
       billingCycle = 'monthly',
     } = req.body;
 
     const user = req.user;
-    const failureTxnId = orderId || `FAILED_${Date.now()}_${Math.floor(100 + Math.random() * 900)}`;
+    const failureTxnId = `FAIL_${(orderId || 'TXN').replace(/[^a-zA-Z0-9_-]/g, '')}_${Date.now()}_${Math.floor(1000 + Math.random() * 9000)}`;
+    const fullReason = [
+      reason,
+      errorCode ? `Code: ${errorCode}` : '',
+      errorSource ? `Source: ${errorSource}` : '',
+      errorStep ? `Step: ${errorStep}` : '',
+    ].filter(Boolean).join(' | ');
 
-    if (category === 'SUBSCRIPTION') {
+    if (category === 'SUBSCRIPTION' || category === 'SELLER_LISTING') {
       const SubscriptionTransaction = require('../models/SubscriptionTransaction');
       try {
         await SubscriptionTransaction.create({
@@ -718,21 +629,23 @@ const recordFailedPayment = async (req, res, next) => {
           userName: user.name || 'Member',
           userRole: user.role || 'USER',
           userEmail: user.email || '',
-          planName: planName || (user.role === 'SELLER' ? 'Seller Direct Lead Pass' : 'Mediator Plan'),
-          billingCycle: billingCycle || 'monthly',
+          planName:
+            category === 'SELLER_LISTING'
+              ? `Pay-Per-Listing Fee (₹${amountPaid || 99})`
+              : planName || (user.role === 'SELLER' ? 'Seller Direct Lead Pass' : 'Mediator Plan'),
+          billingCycle: category === 'SELLER_LISTING' ? 'pay_per_listing' : billingCycle || 'monthly',
           amountPaid: Number(amountPaid) || 0,
           currency: 'INR',
           transactionStatus: 'failed',
-          paymentMethod: 'Cashfree Online Gateway',
+          paymentMethod: 'Razorpay Online Gateway',
           transactionId: failureTxnId,
           purchaseDate: new Date(),
-          notes: `Payment Failed/Cancelled: ${reason}`,
+          notes: `Payment Failed/Cancelled: ${fullReason}`,
         });
       } catch (err) {
         console.warn('Non-critical failed subscription log error:', err.message);
       }
     } else {
-      // Determine duration days
       let durationDays = 7;
       if (durationPlan === '1_month' || durationPlan === 'month') {
         durationDays = 30;
@@ -751,18 +664,18 @@ const recordFailedPayment = async (req, res, next) => {
         socialMediaServices: Array.isArray(socialMediaServices) ? socialMediaServices : [],
         property: propertyId || null,
         amountPaid: Number(amountPaid) || 0,
-        paymentReceipt: 'CASHFREE_ONLINE_PAYMENT_FAILED',
+        paymentReceipt: 'RAZORPAY_ONLINE_PAYMENT_FAILED',
         transactionId: failureTxnId,
         status: 'failed',
         startDate: null,
         endDate: null,
-        adminNotes: `Payment Unsuccessful: ${reason}. Property was NOT promoted to top listing.`,
+        adminNotes: `Payment Unsuccessful: ${fullReason}. Property was NOT promoted.`,
       });
 
       await failedPromotion.save();
     }
 
-    return sendSuccess(res, 'Failed payment information recorded for admin records', { recorded: true });
+    return sendSuccess(res, 'Failed payment diagnostic information recorded', { recorded: true });
   } catch (error) {
     console.error('Error recording failed payment:', error.message);
     return sendError(res, error.message || 'Failed to record payment info', 500);
@@ -770,28 +683,128 @@ const recordFailedPayment = async (req, res, next) => {
 };
 
 /**
- * @desc    Cashfree Webhook Handler
+ * @desc    Razorpay Webhook Handler
  * @route   POST /api/payment/webhook
  * @access  Public
  */
-const cashfreeWebhook = async (req, res, next) => {
+const razorpayWebhook = async (req, res, next) => {
   try {
+    const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
+    if (webhookSecret) {
+      const signature = req.headers['x-razorpay-signature'];
+      const body = JSON.stringify(req.body);
+      const expectedSignature = crypto.createHmac('sha256', webhookSecret).update(body).digest('hex');
+      if (signature !== expectedSignature) {
+        return res.status(400).json({ status: 'ERROR', message: 'Invalid webhook signature' });
+      }
+    }
+
     const event = req.body;
-    console.log('Cashfree Webhook Received:', event ? event.type : 'Empty event');
+    const eventType = event ? event.event : '';
+    console.log('[Razorpay Webhook] Event received:', eventType);
+
+    if (eventType === 'payment.captured' || eventType === 'order.paid') {
+      const payment = event.payload?.payment?.entity || {};
+      const notes = payment.notes || {};
+      const txnId = payment.id || '';
+      const orderId = payment.order_id || '';
+
+      console.log(`[Razorpay Webhook] Processing ${eventType} for txnId: ${txnId}, orderId: ${orderId}`);
+
+      // Handle Subscription auto-fulfillment via webhook fallback
+      if (notes.category === 'SUBSCRIPTION' && notes.userId) {
+        const { User } = require('../models/User');
+        const SubscriptionTransaction = require('../models/SubscriptionTransaction');
+
+        const existingTxn = await SubscriptionTransaction.findOne({
+          transactionId: txnId,
+          transactionStatus: 'success',
+        });
+
+        if (!existingTxn) {
+          const user = await User.findById(notes.userId);
+          if (user) {
+            const isAnnual = notes.billingCycle === 'annual';
+            const durationDays = isAnnual ? 365 : 30;
+            const now = new Date();
+            const endDate = new Date(now.getTime() + durationDays * 24 * 60 * 60 * 1000);
+
+            user.subscription = {
+              planId: notes.planId || 'starter',
+              planName: notes.planName || 'Plan Subscription',
+              billingCycle: isAnnual ? 'annual' : 'monthly',
+              status: 'active',
+              startDate: now,
+              endDate,
+              amountPaid: payment.amount ? payment.amount / 100 : 0,
+              transactionId: txnId,
+              paymentReceipt: 'RAZORPAY_ONLINE_PAYMENT',
+              submittedAt: now,
+              notes: `Auto-fulfilled via Razorpay Webhook on ${now.toISOString()}`,
+            };
+
+            await user.save();
+
+            await SubscriptionTransaction.create({
+              user: user._id,
+              userName: user.name || 'Member',
+              userRole: user.role || 'USER',
+              userEmail: user.email || '',
+              planName: user.subscription.planName,
+              billingCycle: user.subscription.billingCycle,
+              amountPaid: payment.amount ? payment.amount / 100 : 0,
+              currency: 'INR',
+              transactionStatus: 'success',
+              paymentMethod: 'Razorpay Online Gateway',
+              transactionId: txnId,
+              purchaseDate: now,
+            });
+            console.log(`[Razorpay Webhook] Successfully auto-activated subscription for user: ${user._id}`);
+          }
+        }
+      }
+
+      // Handle Group Registration auto-fulfillment via webhook fallback
+      if (notes.category === 'GROUP_REGISTRATION' && notes.groupRegistrationId) {
+        const GroupRegistration = require('../models/GroupRegistration');
+        const reg = await GroupRegistration.findById(notes.groupRegistrationId);
+        if (reg && reg.paymentStatus !== 'success') {
+          reg.paymentStatus = 'success';
+          reg.razorpayOrderId = orderId || reg.razorpayOrderId;
+          reg.razorpayPaymentId = txnId || reg.razorpayPaymentId;
+          reg.failureReason = '';
+          reg.paidAt = new Date();
+          await reg.save();
+          console.log(`[Razorpay Webhook] Auto-marked GroupRegistration ${reg._id} as success.`);
+        }
+      }
+    }
+
     return res.status(200).json({ status: 'OK' });
   } catch (error) {
-    console.error('Cashfree Webhook Error:', error.message);
+    console.error('[Razorpay Webhook] Error:', error.message);
     return res.status(200).json({ status: 'ERROR', message: error.message });
   }
 };
 
 module.exports = {
-  createCashfreeOrder,
-  verifyCashfreePayment,
+  createPaymentOrder,
+  verifyPayment,
   createSubscriptionOrder,
   verifySubscriptionPayment,
   recordFailedPayment,
-  cashfreeWebhook,
-  cashfreeApiRequest,
-  CASHFREE_ENV,
+  razorpayWebhook,
+  // Helper functions
+  createRazorpayOrderDirect,
+  verifyRazorpayPaymentDirect,
+  verifyRazorpaySignature,
+  getRazorpayInstance,
+  isRazorpayConfigured,
+  RAZORPAY_KEY_ID,
+  // Aliases for full backwards compatibility
+  createCashfreeOrder: createPaymentOrder,
+  verifyCashfreePayment: verifyPayment,
+  cashfreeWebhook: razorpayWebhook,
+  cashfreeApiRequest: async () => { throw new Error('Cashfree has been removed. Razorpay is active.'); },
+  CASHFREE_ENV: RAZORPAY_KEY_ID.startsWith('rzp_live') ? 'PRODUCTION' : 'SANDBOX',
 };

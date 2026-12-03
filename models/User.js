@@ -4,8 +4,10 @@ const jwt = require('jsonwebtoken');
 
 const ROLES = {
   SUPER_ADMIN: 'SUPER_ADMIN',
+  EMPLOYEE: 'EMPLOYEE',
   MEDIATOR: 'MEDIATOR',
   SELLER: 'SELLER',
+  BUYER: 'BUYER',
 };
 
 const UserSchema = new mongoose.Schema(
@@ -36,8 +38,8 @@ const UserSchema = new mongoose.Schema(
     role: {
       type: String,
       enum: {
-        values: [ROLES.SUPER_ADMIN, ROLES.MEDIATOR, ROLES.SELLER],
-        message: '{VALUE} is not a valid role. Allowed roles: SUPER_ADMIN, MEDIATOR, SELLER',
+        values: [ROLES.SUPER_ADMIN, ROLES.EMPLOYEE, ROLES.MEDIATOR, ROLES.SELLER, ROLES.BUYER],
+        message: '{VALUE} is not a valid role. Allowed roles: SUPER_ADMIN, EMPLOYEE, MEDIATOR, SELLER, BUYER',
       },
       required: [true, 'Please specify a user role'],
       default: ROLES.SELLER,
@@ -59,7 +61,7 @@ const UserSchema = new mongoose.Schema(
     verificationStatus: {
       type: String,
       enum: ['unverified', 'pending', 'verified', 'rejected'],
-      default: 'unverified',
+      default: 'pending',
     },
     verificationDate: {
       type: Date,
@@ -90,7 +92,7 @@ const UserSchema = new mongoose.Schema(
       agencyName: { type: String, trim: true, default: '' },
       licenseNumber: { type: String, trim: true, default: '' },
       address: { type: String, trim: true, default: '' },
-      city: { type: String, trim: true, default: 'Tamil Nadu' },
+      city: { type: String, trim: true, default: '' },
       state: { type: String, trim: true, default: 'Tamil Nadu' },
       bio: { type: String, trim: true, default: '' },
       avatar: { type: String, default: '/images/avatar/default-user.jpg' },
@@ -180,6 +182,22 @@ const UserSchema = new mongoose.Schema(
         createdAt: { type: Date, default: Date.now },
       },
     ],
+    reviews: [
+      {
+        name: { type: String, required: true, trim: true },
+        rating: { type: Number, required: true, min: 1, max: 5 },
+        comment: { type: String, required: true, trim: true },
+        date: { type: Date, default: Date.now },
+      },
+    ],
+    buyerPreferences: {
+      propertyTypes: { type: [String], default: [] },
+      budgetRange: { type: String, trim: true, default: '' },
+      minBudget: { type: Number, default: 0 },
+      maxBudget: { type: Number, default: null },
+      preferredLocations: { type: [String], default: [] },
+      purpose: { type: String, trim: true, default: 'forSale' },
+    },
   },
   {
     timestamps: true,
@@ -198,6 +216,11 @@ UserSchema.pre('save', async function (next) {
 
 // Compare entered password with hashed password in DB
 UserSchema.methods.comparePassword = async function (candidatePassword) {
+  return await bcrypt.compare(candidatePassword, this.password);
+};
+
+// Alias matchPassword to comparePassword to prevent runtime TypeError across controllers
+UserSchema.methods.matchPassword = async function (candidatePassword) {
   return await bcrypt.compare(candidatePassword, this.password);
 };
 
@@ -227,6 +250,9 @@ UserSchema.methods.toJSON = function () {
   delete obj.__v;
   return obj;
 };
+
+// Compound index for role filtering & verification lookups
+UserSchema.index({ role: 1, isVerified: 1 });
 
 module.exports = {
   User: mongoose.model('User', UserSchema),

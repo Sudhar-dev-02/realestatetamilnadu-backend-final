@@ -19,16 +19,23 @@ const resolveAbsoluteImageUrl = (imagePath, baseUrl) => {
   if (!imagePath) {
     return `${baseUrl}/images/logo/logo-dark.png`;
   }
-  if (imagePath.startsWith('http://') || imagePath.startsWith('https://')) {
-    return imagePath;
+  const clean = String(imagePath).trim().replace(/\\/g, '/');
+  if (clean.startsWith('http://') || clean.startsWith('https://')) {
+    return clean;
   }
-  const cleanPath = imagePath.startsWith('/') ? imagePath : `/${imagePath}`;
+  // Route uploads through /api/uploads so Nginx /api proxy serves it cleanly
+  const uploadMatch = clean.match(/^\/?(?:api\/)?uploads\/(.+)$/);
+  if (uploadMatch) {
+    return `${baseUrl}/api/uploads/${uploadMatch[1]}`;
+  }
+  const cleanPath = clean.startsWith('/') ? clean : `/${clean}`;
   return `${baseUrl}${cleanPath}`;
 };
 
 /**
- * Handle Property Share Route for WhatsApp, Facebook, Twitter, and Social Crawlers
+ * Handle Property Share Route for WhatsApp, Facebook, Twitter, Googlebot, and Social Crawlers
  * Supports lookup by MongoDB _id OR human-readable propertyId (e.g., RETN-PROP-343354)
+ * Generates complete server-side rendered semantic HTML + OpenGraph + JSON-LD Schema.
  */
 const handlePropertyShare = async (req, res) => {
   try {
@@ -51,13 +58,11 @@ const handlePropertyShare = async (req, res) => {
     const isHttps = req.secure || forwardedProto === 'https' || process.env.NODE_ENV === 'production';
     const protocol = isHttps ? 'https' : req.protocol;
     
-    // If request comes from Netlify proxy or custom domain, prefer that as canonical
+    // Canonical primary domain: prefer www.realestatetamilnadu.com
     const forwardedHost = req.get('x-forwarded-host');
     const effectiveHost = forwardedHost || host;
-    const baseUrl = process.env.PUBLIC_URL || `${protocol}://${effectiveHost}`;
-
-    // Target frontend base URL for redirection
-    const clientBaseUrl = (process.env.CLIENT_URL || (forwardedHost ? `${protocol}://${forwardedHost}` : 'https://realestatetamilnadu.netlify.app')).replace(/\/+$/, '');
+    const baseUrl = (process.env.PUBLIC_URL || `${protocol}://${effectiveHost}`).replace(/\/+$/, '');
+    const clientBaseUrl = (process.env.CLIENT_URL || baseUrl).replace(/\/+$/, '');
 
     if (!property) {
       res.status(404).set('Content-Type', 'text/html; charset=utf-8');
@@ -68,8 +73,7 @@ const handlePropertyShare = async (req, res) => {
             <meta charset="UTF-8" />
             <meta name="viewport" content="width=device-width, initial-scale=1.0" />
             <title>Property Not Found | Real Estate Tamil Nadu</title>
-            <meta property="og:title" content="Property Not Found | Real Estate Tamil Nadu" />
-            <meta property="og:description" content="This property listing may have expired or is no longer available." />
+            <meta name="robots" content="noindex, follow" />
             <style>
               body { font-family: system-ui, -apple-system, sans-serif; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; background: #f8fafc; color: #1e293b; text-align: center; padding: 20px; }
               .card { background: white; padding: 40px; border-radius: 16px; box-shadow: 0 4px 20px rgba(0,0,0,0.08); max-width: 480px; width: 100%; }
@@ -82,28 +86,29 @@ const handlePropertyShare = async (req, res) => {
             <div class="card">
               <h1>Listing Not Found</h1>
               <p>The property listing you are looking for has either expired or been removed.</p>
-              <a href="${clientBaseUrl}/#/properties">Browse Available Properties</a>
+              <a href="${clientBaseUrl}/properties">Browse Available Properties in Tamil Nadu</a>
             </div>
           </body>
         </html>
       `);
     }
 
-    const priceFormatted = property.priceFormatted || (property.price ? `₹${Number(property.price).toLocaleString('en-IN')}` : 'Price on Request');
+    const priceNum = property.price ? Number(property.price) : 0;
+    const priceFormatted = property.priceFormatted || (priceNum ? `₹${priceNum.toLocaleString('en-IN')}` : 'Price on Request');
     
-    // Title format: 3 BHK Independent House | ₹65,00,000 | RETN
-    const title = `${property.title || 'Property for Sale'} | ${priceFormatted} | Real Estate Tamil Nadu`;
+    const cityOrDistrict = property.city || property.district || 'Tamil Nadu';
+    const title = `${property.title || 'Property for Sale'} | ${priceFormatted} in ${cityOrDistrict} | Real Estate Tamil Nadu`;
 
-    // Dynamic description highlighting key specs: Sq.ft, beds, baths, location
+    // Dynamic specs
     const specsParts = [];
     if (property.beds) specsParts.push(`${property.beds} BHK`);
     if (property.sqft) specsParts.push(`${Number(property.sqft).toLocaleString('en-IN')} Sq.ft`);
     if (property.propertyType) specsParts.push(property.propertyType);
     if (property.city || property.address) specsParts.push(property.city || property.address);
 
-    const description = specsParts.length > 0
-      ? `${specsParts.join(' • ')} — ${property.description ? property.description.slice(0, 120) + '...' : 'Verified listing on Real Estate Tamil Nadu'}`
-      : (property.description || 'Verified property listing on Real Estate Tamil Nadu. Click to view full photos and contact details.');
+    const description = property.description && property.description.length > 30
+      ? property.description.slice(0, 160) + '...'
+      : `Verified ${property.propertyType || 'property'} for sale in ${cityOrDistrict}, Tamil Nadu. Area: ${property.sqft || ''} Sq.ft, Price: ${priceFormatted}. Direct verified seller contact.`;
 
     // Primary image selection
     const primaryImageRaw = (property.images && property.images.length > 0)
@@ -115,11 +120,90 @@ const handlePropertyShare = async (req, res) => {
     // Canonical link
     const identifier = property.propertyId || property._id;
     const canonicalShareUrl = `${baseUrl}/property/${encodeURIComponent(identifier)}`;
+    const districtHubUrl = `${baseUrl}/properties?location=${encodeURIComponent(cityOrDistrict)}`;
 
     // Client redirect target URL (directs to the React HashRouter SPA view)
     const clientRedirectUrl = `${clientBaseUrl}/#/property-details?id=${encodeURIComponent(property._id)}`;
 
+    // Google JSON-LD Structured Data Schema
+    const jsonLdSchema = [
+      {
+        '@context': 'https://schema.org',
+        '@type': 'RealEstateListing',
+        '@id': `${canonicalShareUrl}#listing`,
+        name: property.title,
+        description: property.description || description,
+        url: canonicalShareUrl,
+        datePosted: property.createdAt || new Date().toISOString(),
+        image: imageUrl,
+        offers: {
+          '@type': 'Offer',
+          price: priceNum,
+          priceCurrency: 'INR',
+          priceSpecification: {
+            '@type': 'UnitPriceSpecification',
+            price: priceNum,
+            priceCurrency: 'INR',
+            valueAddedTaxIncluded: true,
+          },
+          availability: property.status === 'sold' ? 'https://schema.org/SoldOut' : 'https://schema.org/InStock',
+          url: canonicalShareUrl,
+        },
+      },
+      {
+        '@context': 'https://schema.org',
+        '@type': 'SingleFamilyResidence',
+        name: property.title,
+        description: property.description || description,
+        address: {
+          '@type': 'PostalAddress',
+          streetAddress: property.address || property.locality || cityOrDistrict,
+          addressLocality: property.city || property.district || cityOrDistrict,
+          addressRegion: 'Tamil Nadu',
+          addressCountry: 'IN',
+        },
+        floorSize: property.sqft ? {
+          '@type': 'QuantitativeValue',
+          value: Number(property.sqft),
+          unitCode: 'FTK',
+        } : undefined,
+        numberOfRooms: property.beds || undefined,
+        numberOfBathroomsTotal: property.bathrooms || undefined,
+      },
+      {
+        '@context': 'https://schema.org',
+        '@type': 'BreadcrumbList',
+        itemListElement: [
+          {
+            '@type': 'ListItem',
+            position: 1,
+            name: 'Home',
+            item: `${baseUrl}/`,
+          },
+          {
+            '@type': 'ListItem',
+            position: 2,
+            name: 'Properties',
+            item: `${baseUrl}/properties`,
+          },
+          {
+            '@type': 'ListItem',
+            position: 3,
+            name: cityOrDistrict,
+            item: districtHubUrl,
+          },
+          {
+            '@type': 'ListItem',
+            position: 4,
+            name: property.title,
+            item: canonicalShareUrl,
+          },
+        ],
+      },
+    ];
+
     res.set('Content-Type', 'text/html; charset=utf-8');
+    res.set('Cache-Control', 'public, max-age=1800, s-maxage=86400');
 
     return res.send(`
 <!DOCTYPE html>
@@ -129,6 +213,8 @@ const handlePropertyShare = async (req, res) => {
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>${escapeHtml(title)}</title>
     <meta name="description" content="${escapeHtml(description)}" />
+    <link rel="canonical" href="${escapeHtml(canonicalShareUrl)}" />
+    <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1" />
 
     <!-- Open Graph / Facebook / WhatsApp Preview Tags -->
     <meta property="og:type" content="website" />
@@ -144,11 +230,16 @@ const handlePropertyShare = async (req, res) => {
 
     <!-- Twitter Card Meta Tags -->
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:site" content="@RealEstateTN" />
+    <meta name="twitter:site" content="@retn2026" />
     <meta name="twitter:url" content="${escapeHtml(canonicalShareUrl)}" />
     <meta name="twitter:title" content="${escapeHtml(title)}" />
     <meta name="twitter:description" content="${escapeHtml(description)}" />
     <meta name="twitter:image" content="${escapeHtml(imageUrl)}" />
+
+    <!-- JSON-LD Structured Data Schema for Google Search Engine -->
+    <script type="application/ld+json">
+      ${JSON.stringify(jsonLdSchema)}
+    </script>
 
     <!-- Instant Redirect for Real Humans (Crawlers ignore JavaScript) -->
     <script>
@@ -160,9 +251,6 @@ const handlePropertyShare = async (req, res) => {
         }
       })();
     </script>
-    <noscript>
-      <meta http-equiv="refresh" content="0;url=${escapeHtml(clientRedirectUrl)}" />
-    </noscript>
 
     <style>
       body {
@@ -178,44 +266,71 @@ const handlePropertyShare = async (req, res) => {
         box-sizing: border-box;
       }
       .preview-container {
-        max-width: 540px;
-        width: 90%;
+        max-width: 680px;
+        width: 92%;
         background: #1e293b;
         border-radius: 16px;
         overflow: hidden;
         box-shadow: 0 20px 40px rgba(0,0,0,0.4);
         border: 1px solid #334155;
-        margin: 20px;
+        margin: 20px auto;
         text-align: left;
       }
       .preview-image {
         width: 100%;
-        height: 280px;
+        height: 320px;
         object-fit: cover;
         display: block;
         background: #0f172a;
       }
       .preview-body {
-        padding: 24px;
+        padding: 28px;
+      }
+      .breadcrumbs {
+        font-size: 13px;
+        color: #94a3b8;
+        margin-bottom: 12px;
+      }
+      .breadcrumbs a {
+        color: #38bdf8;
+        text-decoration: none;
       }
       .property-price {
         color: #38bdf8;
-        font-size: 24px;
+        font-size: 26px;
         font-weight: 700;
         margin-bottom: 8px;
       }
       .property-title {
-        font-size: 18px;
-        font-weight: 600;
+        font-size: 22px;
+        font-weight: 700;
         color: #ffffff;
-        margin: 0 0 10px 0;
-        line-height: 1.4;
+        margin: 0 0 14px 0;
+        line-height: 1.35;
+      }
+      .specs-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+        gap: 12px;
+        margin: 18px 0;
+        background: #0f172a;
+        padding: 14px;
+        border-radius: 10px;
+      }
+      .spec-item {
+        font-size: 13px;
+        color: #cbd5e1;
+      }
+      .spec-item strong {
+        display: block;
+        color: #ffffff;
+        font-size: 14px;
       }
       .property-desc {
-        font-size: 14px;
+        font-size: 14.5px;
         color: #94a3b8;
-        margin: 0 0 20px 0;
-        line-height: 1.5;
+        margin: 0 0 24px 0;
+        line-height: 1.6;
       }
       .redirect-btn {
         display: inline-block;
@@ -243,16 +358,32 @@ const handlePropertyShare = async (req, res) => {
     </style>
   </head>
   <body>
-    <div class="preview-container">
-      <img src="${escapeHtml(imageUrl)}" alt="${escapeHtml(property.title || 'Property')}" class="preview-image" />
+    <article class="preview-container">
+      <img src="${escapeHtml(imageUrl)}" alt="${escapeHtml(property.title || 'Property')}" class="preview-image" width="680" height="320" />
       <div class="preview-body">
+        <nav class="breadcrumbs" aria-label="Breadcrumb">
+          <a href="${baseUrl}/">Home</a> &gt; 
+          <a href="${baseUrl}/properties">Properties</a> &gt; 
+          <a href="${escapeHtml(districtHubUrl)}">${escapeHtml(cityOrDistrict)}</a>
+        </nav>
         <div class="property-price">${escapeHtml(priceFormatted)}</div>
         <h1 class="property-title">${escapeHtml(property.title)}</h1>
-        <p class="property-desc">${escapeHtml(description)}</p>
-        <a href="${escapeHtml(clientRedirectUrl)}" class="redirect-btn">View Full Property Details & Contact</a>
-        <div class="redirect-hint">Redirecting you to Real Estate Tamil Nadu...</div>
+        
+        <div class="specs-grid">
+          <div class="spec-item">Type: <strong>${escapeHtml(property.propertyType || 'Residential')}</strong></div>
+          <div class="spec-item">Area: <strong>${property.sqft ? `${Number(property.sqft).toLocaleString('en-IN')} Sq.ft` : (property.landArea ? `${property.landArea} ${property.landUnit || ''}` : 'N/A')}</strong></div>
+          ${property.beds ? `<div class="spec-item">Bedrooms: <strong>${escapeHtml(property.beds)} BHK</strong></div>` : ''}
+          <div class="spec-item">Location: <strong>${escapeHtml(cityOrDistrict)}</strong></div>
+          ${property.facingDirection ? `<div class="spec-item">Facing: <strong>${escapeHtml(property.facingDirection)}</strong></div>` : ''}
+          ${property.approvalStatus ? `<div class="spec-item">Approval: <strong>${escapeHtml(property.approvalStatus)}</strong></div>` : ''}
+        </div>
+
+        <p class="property-desc">${escapeHtml(property.description || description)}</p>
+        
+        <a href="${escapeHtml(clientRedirectUrl)}" class="redirect-btn">View Full Property Details, Photos &amp; Contact Owner</a>
+        <div class="redirect-hint">Redirecting to Real Estate Tamil Nadu...</div>
       </div>
-    </div>
+    </article>
   </body>
 </html>
     `);
@@ -262,8 +393,10 @@ const handlePropertyShare = async (req, res) => {
   }
 };
 
-// Mount routes for /property/:id and /p/:id
+// Mount routes for /property/:id, /p/:id, and /api/property/:id, /api/p/:id
 router.get('/property/:id', handlePropertyShare);
 router.get('/p/:id', handlePropertyShare);
+router.get('/api/property/:id', handlePropertyShare);
+router.get('/api/p/:id', handlePropertyShare);
 
 module.exports = router;

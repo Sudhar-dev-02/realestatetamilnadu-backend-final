@@ -73,6 +73,38 @@ const registerSeller = async (req, res, next) => {
 };
 
 /**
+ * @desc    Register a new Buyer with personalized property preferences
+ * @route   POST /api/auth/register/buyer
+ * @access  Public
+ */
+const registerBuyer = async (req, res, next) => {
+  try {
+    const { name, email, password, phone, buyerPreferences } = req.body;
+
+    const result = await authService.registerBuyer({
+      name,
+      email,
+      password,
+      phone,
+      buyerPreferences,
+    });
+
+    return sendSuccess(
+      res,
+      'Buyer account registered successfully! Loading your personalized property matches.',
+      {
+        user: result.user,
+        role: result.user.role,
+        token: result.token,
+      },
+      201
+    );
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
  * @desc    Login User (Super Admin / Mediator / Seller)
  * @route   POST /api/auth/login
  * @access  Public
@@ -178,11 +210,11 @@ const validateReferralCode = async (req, res, next) => {
 const updateProfile = async (req, res, next) => {
   try {
     const user = req.user;
-    const { name, email, phone, profile, currentPassword, newPassword } = req.body;
+    const { name, email, phone, profile, buyerPreferences, currentPassword, newPassword } = req.body;
 
     if (name) user.name = name;
     if (email) user.email = email;
-    if (phone) user.phone = phone;
+    if (phone !== undefined) user.phone = phone;
 
     if (profile && typeof profile === 'object') {
       const existingProfile = user.profile ? (typeof user.profile.toObject === 'function' ? user.profile.toObject() : user.profile) : {};
@@ -191,6 +223,29 @@ const updateProfile = async (req, res, next) => {
         ...profile
       };
       user.markModified('profile');
+    }
+
+    if (buyerPreferences && typeof buyerPreferences === 'object') {
+      const existingPrefs = user.buyerPreferences
+        ? (typeof user.buyerPreferences.toObject === 'function' ? user.buyerPreferences.toObject() : user.buyerPreferences)
+        : {};
+      user.buyerPreferences = {
+        ...existingPrefs,
+        propertyTypes: Array.isArray(buyerPreferences.propertyTypes)
+          ? buyerPreferences.propertyTypes.map((p) => String(p).trim()).filter(Boolean)
+          : (existingPrefs.propertyTypes || []),
+        budgetRange: buyerPreferences.budgetRange !== undefined ? String(buyerPreferences.budgetRange).trim() : (existingPrefs.budgetRange || ''),
+        minBudget: buyerPreferences.minBudget !== undefined ? (Number(buyerPreferences.minBudget) || 0) : (existingPrefs.minBudget || 0),
+        maxBudget:
+          buyerPreferences.maxBudget !== undefined
+            ? (buyerPreferences.maxBudget === null || buyerPreferences.maxBudget === '' ? null : Number(buyerPreferences.maxBudget))
+            : (existingPrefs.maxBudget ?? null),
+        preferredLocations: Array.isArray(buyerPreferences.preferredLocations)
+          ? buyerPreferences.preferredLocations.map((l) => String(l).trim()).filter(Boolean)
+          : (existingPrefs.preferredLocations || []),
+        purpose: buyerPreferences.purpose !== undefined ? String(buyerPreferences.purpose).trim() : (existingPrefs.purpose || 'forSale'),
+      };
+      user.markModified('buyerPreferences');
     }
 
     if (newPassword) {
@@ -274,7 +329,7 @@ const googleAuth = async (req, res, next) => {
  */
 const googleRegister = async (req, res, next) => {
   try {
-    const { name, email, role, phone, agencyName, referralCode, avatar, googleId, googleAuthToken, token, accessToken, idToken } = req.body;
+    const { name, email, role, phone, agencyName, referralCode, buyerPreferences, avatar, googleId, googleAuthToken, token, accessToken, idToken } = req.body;
 
     if (!name || !role) {
       return sendError(res, 'Name and role are required', 400);
@@ -287,6 +342,7 @@ const googleRegister = async (req, res, next) => {
       phone,
       agencyName,
       referralCode,
+      buyerPreferences,
       avatar,
       googleId,
       googleAuthToken,
@@ -296,8 +352,11 @@ const googleRegister = async (req, res, next) => {
     });
 
     const isMediator = result.user.role === 'MEDIATOR';
+    const isBuyer = result.user.role === 'BUYER';
     const message = isMediator
       ? `Mediator registered successfully with Google. Your Referral Code is "${result.referralCode || result.user.referralCode}".`
+      : isBuyer
+      ? 'Buyer account created successfully with Google!'
       : 'Seller registered successfully with Google.';
 
     return sendSuccess(
@@ -482,6 +541,7 @@ const resetPasswordWithOtp = async (req, res, next) => {
 module.exports = {
   registerMediator,
   registerSeller,
+  registerBuyer,
   login,
   getMe,
   validateReferralCode,

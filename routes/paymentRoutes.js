@@ -2,30 +2,30 @@ const express = require('express');
 const router = express.Router();
 const { protect } = require('../middleware/authMiddleware');
 const {
-  createCashfreeOrder,
-  verifyCashfreePayment,
+  createPaymentOrder,
+  verifyPayment,
   createSubscriptionOrder,
   verifySubscriptionPayment,
   recordFailedPayment,
-  cashfreeWebhook,
+  razorpayWebhook,
 } = require('../controllers/paymentController');
 
-// Create Cashfree Order for Promotions
-router.post('/create-order', protect, createCashfreeOrder);
+// Create Razorpay Order for Promotions / Pay-per-listing
+router.post('/create-order', protect, createPaymentOrder);
 
-// Verify Cashfree Payment & Auto Approve Promotion
-router.post('/verify', protect, verifyCashfreePayment);
+// Verify Razorpay Payment & Auto Approve Promotion
+router.post('/verify', protect, verifyPayment);
 
-// Create Cashfree Order for Subscriptions
+// Create Razorpay Order for Subscriptions
 router.post('/create-subscription-order', protect, createSubscriptionOrder);
 
-// Verify Cashfree Payment & Auto Activate Subscription
+// Verify Razorpay Payment & Auto Activate Subscription
 router.post('/verify-subscription', protect, verifySubscriptionPayment);
 
 // Record Failed/Cancelled Payment
 router.post('/record-failed', protect, recordFailedPayment);
 
-// Webhook Callback
-router.post('/webhook', cashfreeWebhook);
+// Razorpay Webhook Callback
+router.post('/webhook', razorpayWebhook);
 
 module.exports = router;

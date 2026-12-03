@@ -6,7 +6,7 @@ const PropertyEnquiry = require('../models/PropertyEnquiry');
 const SubscriptionTransaction = require('../models/SubscriptionTransaction');
 const { verifyPropertyHierarchyAccess } = require('../services/propertyService');
 const { sendSuccess, sendError, sendPaginated } = require('../utils/apiResponse');
-const { cashfreeApiRequest } = require('./paymentController');
+const { verifyRazorpayPaymentDirect } = require('./paymentController');
 
 /**
  * @desc    Get Seller's Own Profile & Hierarchy Management Status
@@ -308,31 +308,24 @@ const createProperty = async (req, res, next) => {
       txnId = (paymentDetails.transactionId || paymentDetails.orderId || '').trim();
       paymentProof = paymentDetails.receipt || null;
 
-      // If online Cashfree payment gateway was used, verify directly with Cashfree server
-      if (paymentDetails.gateway === 'cashfree' || paymentDetails.orderId) {
-        const orderId = (paymentDetails.orderId || paymentDetails.transactionId).trim();
+      // If online Razorpay payment gateway was used, verify directly with Razorpay server
+      if (paymentDetails.gateway === 'razorpay' || paymentDetails.gateway === 'cashfree' || paymentDetails.orderId || paymentDetails.paymentId) {
+        const orderId = (paymentDetails.orderId || '').trim();
+        const paymentId = (paymentDetails.paymentId || paymentDetails.transactionId || '').trim();
+        const signature = (paymentDetails.signature || '').trim();
         try {
-          const orderDetails = await cashfreeApiRequest(`/pg/orders/${orderId}`, 'GET');
-          if (orderDetails.order_status !== 'PAID') {
-            return sendError(res, `Payment is not completed. Status: ${orderDetails.order_status}`, 400);
+          const verification = await verifyRazorpayPaymentDirect({ orderId, paymentId, signature });
+          if (!verification.success) {
+            return sendError(res, verification.error || 'Payment gateway verification failed on Razorpay.', 400);
           }
-          txnId = orderId;
-          try {
-            const paymentsList = await cashfreeApiRequest(`/pg/orders/${orderId}/payments`, 'GET');
-            if (Array.isArray(paymentsList) && paymentsList.length > 0) {
-              const successPayment = paymentsList.find((p) => p.payment_status === 'SUCCESS') || paymentsList[0];
-              if (successPayment && (successPayment.cf_payment_id || successPayment.payment_id)) {
-                txnId = String(successPayment.cf_payment_id || successPayment.payment_id);
-              }
-            }
-          } catch (err) {
-            console.warn('Could not fetch Cashfree payment ID, using orderId:', err.message);
+          if (verification.txnId) {
+            txnId = String(verification.txnId);
           }
-          paymentMethod = 'Cashfree Online Gateway';
-          paymentProof = 'CASHFREE_ONLINE_PAYMENT';
-        } catch (cfErr) {
-          console.error('Cashfree order verification failed:', cfErr.message);
-          return sendError(res, `Payment gateway verification failed: ${cfErr.message}`, 400);
+          paymentMethod = 'Razorpay Online Gateway';
+          paymentProof = 'RAZORPAY_ONLINE_PAYMENT';
+        } catch (rzpErr) {
+          console.error('Razorpay order verification failed:', rzpErr.message);
+          return sendError(res, `Payment gateway verification failed: ${rzpErr.message}`, 400);
         }
       }
 
@@ -365,7 +358,7 @@ const createProperty = async (req, res, next) => {
             amountPaid: paidListingFee,
             currency: 'INR',
             transactionStatus: 'success',
-            paymentMethod: paymentMethod || 'Cashfree Online / UPI',
+            paymentMethod: paymentMethod || 'Razorpay Online / UPI',
             transactionId: txnId,
             property: property._id,
             propertyTitle: property.title || property.plotName || 'Property Listing',
@@ -576,17 +569,21 @@ const createProperty = async (req, res, next) => {
       let txnId = (paymentDetails.transactionId || paymentDetails.orderId || '').trim();
       let paymentMethod = 'UPI / Manual QR';
 
-      if (paymentDetails.gateway === 'cashfree' || paymentDetails.orderId) {
-        const orderId = (paymentDetails.orderId || paymentDetails.transactionId).trim();
+      if (paymentDetails.gateway === 'razorpay' || paymentDetails.gateway === 'cashfree' || paymentDetails.orderId || paymentDetails.paymentId) {
+        const orderId = (paymentDetails.orderId || '').trim();
+        const paymentId = (paymentDetails.paymentId || paymentDetails.transactionId || '').trim();
+        const signature = (paymentDetails.signature || '').trim();
         try {
-          const orderDetails = await cashfreeApiRequest(`/pg/orders/${orderId}`, 'GET');
-          if (orderDetails.order_status !== 'PAID') {
-            return sendError(res, `Payment is not completed. Status: ${orderDetails.order_status}`, 400);
+          const verification = await verifyRazorpayPaymentDirect({ orderId, paymentId, signature });
+          if (!verification.success) {
+            return sendError(res, verification.error || 'Payment gateway verification failed on Razorpay.', 400);
           }
-          txnId = orderId;
-          paymentMethod = 'Cashfree Online Gateway';
-        } catch (cfErr) {
-          return sendError(res, `Payment gateway verification failed: ${cfErr.message}`, 400);
+          if (verification.txnId) {
+            txnId = String(verification.txnId);
+          }
+          paymentMethod = 'Razorpay Online Gateway';
+        } catch (rzpErr) {
+          return sendError(res, `Payment gateway verification failed: ${rzpErr.message}`, 400);
         }
       }
 

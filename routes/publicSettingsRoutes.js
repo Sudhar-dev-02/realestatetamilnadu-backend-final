@@ -5,13 +5,28 @@ const Client = require('../models/Client');
 const Blog = require('../models/Blog');
 const FAQ = require('../models/FAQ');
 const ContactEntry = require('../models/ContactEntry');
+const PromotionSetting = require('../models/PromotionSetting');
+const PageSetting = require('../models/PageSetting');
 const { sendSuccess, sendError } = require('../utils/apiResponse');
 
 const router = express.Router();
 
+// Production Caching Middleware: 5-minute client & CDN cache for static public content
+const cachePublicRead = (req, res, next) => {
+  if (req.method === 'GET') {
+    res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=60');
+  }
+  next();
+};
+
+router.use(cachePublicRead);
+
 // GET /api/public/plans - Get active subscription plans
 router.get('/plans', async (req, res, next) => {
   try {
+    if (typeof SubscriptionPlan.ensureDefaultPlans === 'function') {
+      await SubscriptionPlan.ensureDefaultPlans();
+    }
     const plans = await SubscriptionPlan.find({ isActive: true }).sort({ order: 1 });
     return sendSuccess(res, 'Subscription plans retrieved', plans);
   } catch (err) {
@@ -79,8 +94,6 @@ router.post('/contact', async (req, res, next) => {
   }
 });
 
-const PromotionSetting = require('../models/PromotionSetting');
-
 // GET /api/public/promotion-settings & /api/public/promotions/settings - Get active promotion configuration
 router.get(['/promotion-settings', '/promotions/settings'], async (req, res, next) => {
   try {
@@ -89,6 +102,20 @@ router.get(['/promotion-settings', '/promotions/settings'], async (req, res, nex
       settings = await PromotionSetting.create({});
     }
     return sendSuccess(res, 'Promotion settings retrieved', settings);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /api/public/terms-and-conditions & /api/public/page-settings/:key - Dynamic Page Settings (e.g. Terms & Conditions)
+router.get(['/terms-and-conditions', '/page-settings', '/page-settings/:key'], async (req, res, next) => {
+  try {
+    const key = req.params.key || 'payment_terms';
+    let setting = await PageSetting.findOne({ key });
+    if (!setting) {
+      setting = await PageSetting.create({ key });
+    }
+    return sendSuccess(res, 'Page setting retrieved successfully', setting);
   } catch (err) {
     next(err);
   }

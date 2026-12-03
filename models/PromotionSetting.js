@@ -108,6 +108,17 @@ const PromotionSettingSchema = new mongoose.Schema(
       type: String,
       default: 'Admin marketing team will personally call and guide you to launch tailored social media ads and reel promotions for your property.',
     },
+    // Group Registration Page Payment Fee (INR)
+    groupRegistrationFee: {
+      type: Number,
+      default: 99,
+      min: 1,
+    },
+    groupRegistrationFees: {
+      Buyer: { type: Number, default: 99, min: 1 },
+      Seller: { type: Number, default: 199, min: 1 },
+      Mediator: { type: Number, default: 299, min: 1 },
+    },
   },
   {
     timestamps: true,

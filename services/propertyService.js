@@ -21,8 +21,8 @@ const verifyPropertyHierarchyAccess = async (propertyId, user) => {
     throw error;
   }
 
-  // Super Admin has unrestricted access
-  if (user.role === ROLES.SUPER_ADMIN) {
+  // Super Admin & Employee have unrestricted access
+  if (user.role === ROLES.SUPER_ADMIN || user.role === ROLES.EMPLOYEE) {
     return property;
   }
 

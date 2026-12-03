@@ -37,6 +37,8 @@ const registerMediator = async ({ name, email, password, phone, profile = {} }) 
       avatar: profile.avatar || '/images/avatar/default-user.jpg',
     },
     isActive: true,
+    isVerified: false,
+    verificationStatus: 'pending',
   });
 
   const token = mediator.getSignedJwtToken();
@@ -105,6 +107,60 @@ const registerSeller = async ({ name, email, password, phone, referralCode, prof
     user: seller,
     token,
     mediatorInfo,
+  };
+};
+
+/**
+ * Register a new Buyer with personalized property preferences
+ * @param {Object} data Registration data { name, email, password, phone, buyerPreferences }
+ * @returns {Promise<{user: Object, token: String}>}
+ */
+const registerBuyer = async ({ name, email, password, phone, buyerPreferences = {} }) => {
+  const existingUser = await User.findOne({ email: email.toLowerCase().trim() });
+  if (existingUser) {
+    const error = new Error('An account with this email address already exists');
+    error.statusCode = 409;
+    throw error;
+  }
+
+  const cleanPrefs = {
+    propertyTypes: Array.isArray(buyerPreferences?.propertyTypes)
+      ? buyerPreferences.propertyTypes.map((p) => String(p).trim()).filter(Boolean)
+      : [],
+    budgetRange: buyerPreferences?.budgetRange ? String(buyerPreferences.budgetRange).trim() : '',
+    minBudget: Number(buyerPreferences?.minBudget) || 0,
+    maxBudget:
+      buyerPreferences?.maxBudget !== undefined &&
+      buyerPreferences?.maxBudget !== null &&
+      buyerPreferences?.maxBudget !== ''
+        ? Number(buyerPreferences.maxBudget)
+        : null,
+    preferredLocations: Array.isArray(buyerPreferences?.preferredLocations)
+      ? buyerPreferences.preferredLocations.map((l) => String(l).trim()).filter(Boolean)
+      : [],
+    purpose: buyerPreferences?.purpose ? String(buyerPreferences.purpose).trim() : 'forSale',
+  };
+
+  const buyer = await User.create({
+    name: name.trim(),
+    email: email.toLowerCase().trim(),
+    password,
+    role: ROLES.BUYER,
+    phone: phone ? phone.trim() : '',
+    profile: {
+      city: cleanPrefs.preferredLocations[0] || '',
+      state: 'Tamil Nadu',
+      avatar: '/images/avatar/default-user.jpg',
+    },
+    buyerPreferences: cleanPrefs,
+    isActive: true,
+  });
+
+  const token = buyer.getSignedJwtToken();
+
+  return {
+    user: buyer,
+    token,
   };
 };
 
@@ -321,7 +377,7 @@ const googleAuth = async ({ token, accessToken, idToken, email, name, avatar, go
 /**
  * Google Register - Registers new Mediator or Seller with required role-specific fields
  */
-const googleRegister = async ({ name, email, role, phone, agencyName, referralCode, avatar, googleId, googleAuthToken, token, accessToken, idToken }) => {
+const googleRegister = async ({ name, email, role, phone, agencyName, referralCode, buyerPreferences, avatar, googleId, googleAuthToken, token, accessToken, idToken }) => {
   if (!role || !name) {
     const error = new Error('Name and role are required for registration');
     error.statusCode = 400;
@@ -366,9 +422,53 @@ const googleRegister = async ({ name, email, role, phone, agencyName, referralCo
 
   const crypto = require('crypto');
   const randomPassword = crypto.randomBytes(16).toString('hex') + 'A1!';
-  const selectedRole = role === ROLES.MEDIATOR ? ROLES.MEDIATOR : ROLES.SELLER;
+  const selectedRole =
+    role === ROLES.MEDIATOR
+      ? ROLES.MEDIATOR
+      : role === ROLES.BUYER
+      ? ROLES.BUYER
+      : ROLES.SELLER;
 
-  if (selectedRole === ROLES.MEDIATOR) {
+  if (selectedRole === ROLES.BUYER) {
+    const cleanPrefs = {
+      propertyTypes: Array.isArray(buyerPreferences?.propertyTypes)
+        ? buyerPreferences.propertyTypes.map((p) => String(p).trim()).filter(Boolean)
+        : [],
+      budgetRange: buyerPreferences?.budgetRange ? String(buyerPreferences.budgetRange).trim() : '',
+      minBudget: Number(buyerPreferences?.minBudget) || 0,
+      maxBudget:
+        buyerPreferences?.maxBudget !== undefined &&
+        buyerPreferences?.maxBudget !== null &&
+        buyerPreferences?.maxBudget !== ''
+          ? Number(buyerPreferences.maxBudget)
+          : null,
+      preferredLocations: Array.isArray(buyerPreferences?.preferredLocations)
+        ? buyerPreferences.preferredLocations.map((l) => String(l).trim()).filter(Boolean)
+        : [],
+      purpose: buyerPreferences?.purpose ? String(buyerPreferences.purpose).trim() : 'forSale',
+    };
+
+    const buyer = await User.create({
+      name: name.trim(),
+      email: cleanEmail,
+      password: randomPassword,
+      role: ROLES.BUYER,
+      phone: phone ? phone.trim() : '',
+      profile: {
+        avatar: avatar || '/images/avatar/default-user.jpg',
+        city: cleanPrefs.preferredLocations[0] || '',
+        state: 'Tamil Nadu',
+      },
+      buyerPreferences: cleanPrefs,
+      isActive: true,
+    });
+
+    const appToken = buyer.getSignedJwtToken();
+    return {
+      user: buyer,
+      token: appToken,
+    };
+  } else if (selectedRole === ROLES.MEDIATOR) {
     const mediatorReferralCode = await generateUniqueReferralCode(User, 'MED');
     const mediator = await User.create({
       name: name.trim(),
@@ -384,6 +484,8 @@ const googleRegister = async ({ name, email, role, phone, agencyName, referralCo
         state: 'Tamil Nadu',
       },
       isActive: true,
+      isVerified: false,
+      verificationStatus: 'pending',
     });
 
     const token = mediator.getSignedJwtToken();
@@ -439,6 +541,7 @@ const googleRegister = async ({ name, email, role, phone, agencyName, referralCo
 module.exports = {
   registerMediator,
   registerSeller,
+  registerBuyer,
   loginUser,
   googleAuth,
   googleRegister,

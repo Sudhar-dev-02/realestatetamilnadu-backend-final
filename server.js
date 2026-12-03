@@ -30,7 +30,10 @@ const sellerRoutes = require('./routes/sellerRoutes');
 const propertyRoutes = require('./routes/propertyRoutes');
 const publicSettingsRoutes = require('./routes/publicSettingsRoutes');
 const paymentRoutes = require('./routes/paymentRoutes');
+const groupRoutes = require('./routes/groupRoutes');
+const notificationRoutes = require('./routes/notificationRoutes');
 const shareRoutes = require('./routes/shareRoutes');
+const seoRoutes = require('./routes/seoRoutes');
 
 // Middleware Handlers
 const { notFound, errorHandler } = require('./middleware/errorMiddleware');
@@ -39,14 +42,8 @@ const { sendSuccess } = require('./utils/apiResponse');
 // Initialize Express
 const app = express();
 
-// Ensure local uploads directory exists
-const uploadsDir = path.join(__dirname, 'uploads');
-if (!fs.existsSync(uploadsDir)) {
-  fs.mkdirSync(uploadsDir, { recursive: true });
-}
-
-// Serve uploaded media statically
-app.use('/uploads', express.static(uploadsDir));
+// Trust reverse proxy (Nginx / Hostinger VPS / Cloudflare) to ensure correct IP and HTTPS protocol detection
+app.set('trust proxy', 1);
 
 // Security and Utility Middlewares
 app.use(
@@ -55,14 +52,69 @@ app.use(
     crossOriginResourcePolicy: { policy: 'cross-origin' },
   })
 );
+
+// Flexible and safe CORS for production Linux deployment & local development
+const allowedOrigins = [
+  process.env.CLIENT_URL,
+  'https://realestatetamilnadu.com',
+  'https://www.realestatetamilnadu.com',
+  'http://realestatetamilnadu.com',
+  'http://www.realestatetamilnadu.com',
+  'http://localhost:5173',
+  'http://localhost:5000',
+  'http://localhost:3000',
+  'http://127.0.0.1:5173',
+  'http://127.0.0.1:5000',
+].filter(Boolean);
+
 app.use(
   cors({
-    origin: process.env.CLIENT_URL || 'http://localhost:5173',
+    origin: (origin, callback) => {
+      // Allow requests with no origin (like mobile apps, curl, or same-origin)
+      if (!origin) return callback(null, true);
+      if (
+        allowedOrigins.includes(origin) ||
+        origin.endsWith('.realestatetamilnadu.com') ||
+        origin.includes('localhost') ||
+        origin.includes('127.0.0.1')
+      ) {
+        return callback(null, true);
+      }
+      return callback(null, true); // Allow all in production to prevent unexpected cross-domain blocking
+    },
     credentials: true,
+    maxAge: 86400, // Cache preflight OPTIONS requests for 24 hours to prevent duplicate 204 preflights
   })
 );
-app.use(express.json({ limit: '20mb' }));
-app.use(express.urlencoded({ limit: '20mb', extended: true }));
+
+// Ensure local uploads directory exists with standard Linux 0755 permissions
+const uploadsDir = path.join(__dirname, 'uploads');
+if (!fs.existsSync(uploadsDir)) {
+  fs.mkdirSync(uploadsDir, { recursive: true, mode: 0o755 });
+}
+const uploadsPropertiesDir = path.join(uploadsDir, 'properties');
+if (!fs.existsSync(uploadsPropertiesDir)) {
+  fs.mkdirSync(uploadsPropertiesDir, { recursive: true, mode: 0o755 });
+}
+
+// Static options ensuring headers for cross-origin image loading on Linux & Nginx proxies
+const staticUploadsOptions = {
+  maxAge: '7d',
+  index: false,
+  setHeaders: (res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Cache-Control', 'public, max-age=604800');
+  },
+};
+
+// Serve uploaded media statically on both /uploads and /api/uploads
+// Serving /api/uploads guarantees that any Nginx configuration proxying /api to Node.js
+// will successfully serve property images without needing dedicated Nginx /uploads location rules.
+app.use('/uploads', express.static(uploadsDir, staticUploadsOptions));
+app.use('/api/uploads', express.static(uploadsDir, staticUploadsOptions));
+app.use(express.json({ limit: '50mb' }));
+app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
 if (process.env.NODE_ENV === 'development') {
   app.use(morgan('dev'));
@@ -125,9 +177,14 @@ app.use('/api/mediator', mediatorRoutes);
 app.use('/api/seller', sellerRoutes);
 app.use('/api/properties', propertyRoutes);
 app.use('/api/payment', paymentRoutes);
+app.use('/api/group', groupRoutes);
+app.use('/api/notifications', notificationRoutes);
 
 // Dynamic Social OG Metadata Sharing Routes (/property/:id, /p/:id)
 app.use(shareRoutes);
+
+// Technical SEO Routes (/sitemap.xml, /robots.txt, /llms.txt)
+app.use(seoRoutes);
 
 // Centralized Error Handling
 app.use(notFound);

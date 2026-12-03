@@ -3,6 +3,7 @@ const { body } = require('express-validator');
 const {
   registerMediator,
   registerSeller,
+  registerBuyer,
   login,
   getMe,
   validateReferralCode,
@@ -57,9 +58,19 @@ const resetPasswordValidation = [
   validate,
 ];
 
+const buyerValidation = [
+  body('name').trim().notEmpty().withMessage('Full name is required'),
+  body('email').isEmail().withMessage('Please provide a valid email address'),
+  body('password')
+    .isLength({ min: 6 })
+    .withMessage('Password must be at least 6 characters long'),
+  validate,
+];
+
 // Routes
 router.post('/register/mediator', mediatorValidation, registerMediator);
 router.post('/register/seller', sellerValidation, registerSeller);
+router.post('/register/buyer', buyerValidation, registerBuyer);
 router.post('/login', loginValidation, login);
 router.post('/google-auth', googleAuth);
 router.post('/google-register', googleRegister);

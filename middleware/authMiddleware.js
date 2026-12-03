@@ -70,7 +70,7 @@ const protect = async (req, res, next) => {
           endDate: user.queuedSubscription.endDate,
           amountPaid: user.queuedSubscription.amountPaid,
           transactionId: user.queuedSubscription.transactionId,
-          paymentReceipt: 'CASHFREE_ONLINE_PAYMENT',
+          paymentReceipt: user.queuedSubscription.paymentReceipt || 'RAZORPAY_ONLINE_PAYMENT',
           submittedAt: now,
           notes: `Auto-activated from queued plan on ${now.toLocaleString('en-IN')}`,
         };

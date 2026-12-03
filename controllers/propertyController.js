@@ -6,8 +6,12 @@ const PromotionSetting = require('../models/PromotionSetting');
 const SubscriptionTransaction = require('../models/SubscriptionTransaction');
 const { User, ROLES } = require('../models/User');
 const authService = require('../services/authService');
+const {
+  recordPropertyVisitNotification,
+  recordPropertyInterestNotification,
+} = require('../services/notificationService');
 const { sendSuccess, sendError, sendPaginated } = require('../utils/apiResponse');
-const { cashfreeApiRequest, CASHFREE_ENV } = require('./paymentController');
+const { createRazorpayOrderDirect, verifyRazorpayPaymentDirect, RAZORPAY_KEY_ID } = require('./paymentController');
 
 const escapeRegex = (string) => {
   return string.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -140,7 +144,7 @@ const getPublicProperties = async (req, res, next) => {
       Property.countDocuments(query),
       Property.find(query)
         .select(
-          'propertyId title price propertyType purpose city address district images beds baths sqft landArea landUnit featured topListing seller mediator createdAt status'
+          'propertyId title price propertyType purpose city address district images beds baths sqft landArea landUnit featured topListing seller mediator ownerName contactPhone createdAt status'
         )
         .populate('seller', 'name email phone profile.avatar')
         .populate('mediator', 'name email phone referralCode')
@@ -259,14 +263,23 @@ const getPublicPropertyById = async (req, res, next) => {
     const seller = property.seller;
     propertyObj.isSellerPremium = true;
 
+    // Prioritize custom seller/owner contact info entered during listing (e.g. by Super Admin)
+    const resolvedContactName = (property.ownerName && property.ownerName.trim())
+      ? property.ownerName.trim()
+      : (seller?.name ? seller.name.replace(/\(Seller under.*?\)/gi, '').trim() : 'Property Owner');
+
+    const resolvedContactPhone = (property.contactPhone && property.contactPhone.trim())
+      ? property.contactPhone.trim()
+      : (seller?.phone || adminContact.phone || '');
+
     if (seller) {
       propertyObj.contactPersonType = 'SELLER';
       propertyObj.isDirectSellerContact = true;
       propertyObj.contactPerson = {
         _id: seller._id,
-        name: seller.name?.replace(/\(Seller under.*?\)/gi, '').trim() || 'Verified Property Owner',
-        email: seller.email || '',
-        phone: seller.phone || '',
+        name: resolvedContactName,
+        email: '', // Never show seller email publicly as requested
+        phone: resolvedContactPhone,
         avatar: seller.profile?.avatar || '/images/avatar/default-user.jpg',
         role: 'SELLER',
         isVerified: true,
@@ -276,14 +289,23 @@ const getPublicPropertyById = async (req, res, next) => {
 
       if (propertyObj.seller) {
         propertyObj.seller.isContactLocked = false;
-        propertyObj.seller.phone = seller.phone || '';
-        propertyObj.seller.email = seller.email || '';
+        propertyObj.seller.name = resolvedContactName;
+        propertyObj.seller.phone = resolvedContactPhone;
+        propertyObj.seller.email = '';
       }
     } else {
       propertyObj.contactPersonType = 'SUPER_ADMIN';
       propertyObj.isDirectSellerContact = false;
-      propertyObj.contactPerson = adminContact;
+      propertyObj.contactPerson = {
+        ...adminContact,
+        name: resolvedContactName,
+        phone: resolvedContactPhone,
+        email: '',
+      };
     }
+
+    // Track property visit & update mediator/seller LinkedIn-style notification asynchronously
+    recordPropertyVisitNotification(property).catch(() => {});
 
     return sendSuccess(res, 'Property details retrieved', propertyObj);
   } catch (error) {
@@ -389,6 +411,9 @@ const markPropertyInterested = async (req, res, next) => {
       status: 'NEW',
     });
 
+    // Update LinkedIn-style interest notification + unlock CTA for mediator & seller
+    recordPropertyInterestNotification(property, name, 'INTEREST').catch(() => {});
+
     return sendSuccess(res, 'Marked as interested! The seller and mediator have been notified.', { isInterested: true, enquiry }, 201);
   } catch (error) {
     next(error);
@@ -458,6 +483,9 @@ const submitPropertyEnquiry = async (req, res, next) => {
       status: 'NEW',
     });
 
+    // Update LinkedIn-style enquiry notification + unlock CTA for mediator & seller
+    recordPropertyInterestNotification(property, buyerName.trim(), 'ENQUIRY').catch(() => {});
+
     return sendSuccess(res, 'Enquiry submitted successfully! The property agent will contact you shortly.', enquiry, 201);
   } catch (error) {
     next(error);
@@ -504,7 +532,7 @@ const submitPublicProperty = async (req, res, next) => {
       if (googleUserData && googleUserData.email) {
         // Authenticate / Register via Google
         const cleanEmail = googleUserData.email.toLowerCase().trim();
-        const existingUser = await User.findOne({ email: cleanEmail }).populate('referredBy', 'name email phone referralCode');
+        const existingUser = await User.findOne({ email: { $regex: new RegExp('^' + cleanEmail.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$', 'i') } }).populate('referredBy', 'name email phone referralCode');
 
         if (existingUser) {
           if (!existingUser.isActive) {
@@ -579,7 +607,7 @@ const submitPublicProperty = async (req, res, next) => {
         }
 
         // Check if user already exists
-        const existingUser = await User.findOne({ email: email.toLowerCase().trim() });
+        const existingUser = await User.findOne({ email: { $regex: new RegExp('^' + email.toLowerCase().trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$', 'i') } });
         if (existingUser) {
           const isMatch = await existingUser.matchPassword(password);
           if (isMatch) {
@@ -646,49 +674,35 @@ const submitPublicProperty = async (req, res, next) => {
           !paymentDetails.paymentId &&
           !paymentDetails.isFreeOverride)
       ) {
-        // Generate Cashfree Order for ₹paidFee listing charge
-        const orderId = `lst_${sellerUser._id.toString().slice(-6)}_${Date.now()}`;
+        // Generate Razorpay Order for ₹paidFee listing charge
+        const receipt = `lst_${sellerUser._id.toString().slice(-6)}_${Date.now()}`.slice(0, 40);
         let rawPhone = sellerUser.phone ? String(sellerUser.phone).replace(/\D/g, '') : '';
         if (rawPhone.length < 10) rawPhone = '9999999999';
         else if (rawPhone.length > 10) rawPhone = rawPhone.slice(-10);
 
-        let clientUrl = process.env.CLIENT_URL || 'http://localhost:5173';
-        let returnUrl = `${clientUrl}/#/submit-property?order_id={order_id}`;
-
-        let cashfreeOrder = null;
+        let razorpayOrder = null;
         try {
-          const cfResponse = await cashfreeApiRequest('/pg/orders', 'POST', {
-            order_id: orderId,
-            order_amount: Number(paidFee) || 99,
-            order_currency: 'INR',
-            customer_details: {
-              customer_id: sellerUser._id.toString(),
-              customer_name: sellerUser.name || 'Property Seller',
-              customer_email: sellerUser.email || 'seller@realestatetamilnadu.com',
-              customer_phone: rawPhone,
-            },
-            order_meta: {
-              return_url: returnUrl,
+          razorpayOrder = await createRazorpayOrderDirect({
+            amount: Number(paidFee) || 99,
+            receipt,
+            notes: {
+              category: 'SELLER_LISTING',
+              userId: sellerUser._id.toString(),
+              userName: sellerUser.name || 'Property Seller',
+              userEmail: sellerUser.email || 'seller@realestatetamilnadu.com',
+              userPhone: rawPhone,
             },
           });
-
-          cashfreeOrder = {
-            orderId: cfResponse.order_id,
-            paymentSessionId: cfResponse.payment_session_id,
-            orderAmount: cfResponse.order_amount,
-            orderCurrency: cfResponse.order_currency,
-            environment: CASHFREE_ENV,
-          };
-        } catch (cfErr) {
-          console.error('[submitPublicProperty] Cashfree Order creation notice:', cfErr.message);
-          return sendError(res, `Failed to initialize Cashfree payment: ${cfErr.message}`, 500);
+        } catch (rzpErr) {
+          console.error('[submitPublicProperty] Razorpay Order creation notice:', rzpErr.message);
+          return sendError(res, `Failed to initialize Razorpay payment: ${rzpErr.message}`, 500);
         }
 
         return res.status(402).json({
           success: false,
           paymentRequired: true,
-          message: `Please complete the ₹${paidFee} listing payment via Cashfree to publish your property.`,
-          cashfreeOrder,
+          message: `Please complete the ₹${paidFee} listing payment via Razorpay to publish your property.`,
+          razorpayOrder,
           token: authToken,
           user: {
             _id: sellerUser._id,
@@ -701,42 +715,34 @@ const submitPublicProperty = async (req, res, next) => {
             currentCount: existingCount,
             freeLimit,
             paidFee,
-            cashfreeOrder,
+            razorpayOrder,
           },
         });
       }
 
       // Valid payment provided
       txId =
-        paymentDetails.orderId ||
-        paymentDetails.transactionId ||
         paymentDetails.paymentId ||
+        paymentDetails.transactionId ||
+        paymentDetails.orderId ||
         `TXN-LST-${Date.now()}`;
       amountPaid = Number(paymentDetails.amountPaid) || paidFee;
 
-      // Verify status directly with Cashfree if orderId is provided
-      if (paymentDetails.orderId && !paymentDetails.isFreeOverride) {
-        const orderId = String(paymentDetails.orderId).trim();
+      // Verify status directly with Razorpay if orderId or paymentId is provided
+      if ((paymentDetails.orderId || paymentDetails.paymentId) && !paymentDetails.isFreeOverride) {
+        const orderId = paymentDetails.orderId ? String(paymentDetails.orderId).trim() : '';
+        const paymentId = paymentDetails.paymentId ? String(paymentDetails.paymentId).trim() : '';
+        const signature = paymentDetails.signature ? String(paymentDetails.signature).trim() : '';
         try {
-          const orderDetails = await cashfreeApiRequest(`/pg/orders/${orderId}`, 'GET');
-          if (orderDetails.order_status !== 'PAID' && orderDetails.order_status !== 'SUCCESS') {
-            return sendError(res, `Payment is not completed. Cashfree status: ${orderDetails.order_status}`, 400);
+          const verification = await verifyRazorpayPaymentDirect({ orderId, paymentId, signature });
+          if (!verification.success) {
+            return sendError(res, verification.error || 'Payment gateway verification failed on Razorpay.', 400);
           }
-          txId = orderId;
-          amountPaid = Number(orderDetails.order_amount) || paidFee;
-          try {
-            const paymentsList = await cashfreeApiRequest(`/pg/orders/${orderId}/payments`, 'GET');
-            if (Array.isArray(paymentsList) && paymentsList.length > 0) {
-              const successPayment = paymentsList.find((p) => p.payment_status === 'SUCCESS') || paymentsList[0];
-              if (successPayment && (successPayment.cf_payment_id || successPayment.payment_id)) {
-                txId = String(successPayment.cf_payment_id || successPayment.payment_id);
-              }
-            }
-          } catch (err) {
-            console.warn('[submitPublicProperty] Could not fetch Cashfree payment ID, using orderId:', err.message);
+          if (verification.txnId) {
+            txId = String(verification.txnId);
           }
         } catch (vErr) {
-          console.error('[submitPublicProperty] Cashfree verification failed:', vErr.message);
+          console.error('[submitPublicProperty] Razorpay verification failed:', vErr.message);
           return sendError(res, `Payment gateway verification failed: ${vErr.message}`, 400);
         }
       }
@@ -746,6 +752,7 @@ const submitPublicProperty = async (req, res, next) => {
         amountPaid,
         transactionId: txId,
         paymentDate: new Date(),
+        paymentMethod: paymentDetails.paymentMethod || 'Razorpay PG',
       };
     }
 
@@ -758,9 +765,17 @@ const submitPublicProperty = async (req, res, next) => {
 
     let images = [];
     if (Array.isArray(propertyData.images) && propertyData.images.length > 0) {
-      images = propertyData.images.filter((img) => img && typeof img === 'string' && img.trim() !== '');
-    } else if (propertyData.imageUrl) {
-      images = [propertyData.imageUrl];
+      const seen = new Set();
+      images = propertyData.images
+        .filter((img) => img && typeof img === 'string' && img.trim() !== '')
+        .map((img) => img.trim().replace(/\\/g, '/'))
+        .filter((img) => {
+          if (seen.has(img)) return false;
+          seen.add(img);
+          return true;
+        });
+    } else if (propertyData.imageUrl && typeof propertyData.imageUrl === 'string') {
+      images = [propertyData.imageUrl.trim().replace(/\\/g, '/')];
     }
 
     if (images.length === 0) {
@@ -784,6 +799,17 @@ const submitPublicProperty = async (req, res, next) => {
     else if (lu.includes('acre')) cleanLandUnit = 'acre';
     else if (lu.includes('ground')) cleanLandUnit = 'ground';
 
+    const isPlotOrLand = ['Plot', 'Land', 'Agricultural Land', 'Residential Plot'].includes(propertyType);
+    const sqftVal = Number(propertyData.sqft) || (!isPlotOrLand ? (Number(propertyData.landArea) || 0) : 0);
+    const landAreaVal = Number(propertyData.landArea) || (isPlotOrLand ? (Number(propertyData.sqft) || 0) : 0);
+
+    const rawAmenities = propertyData.amenities;
+    const amenitiesArr = Array.isArray(rawAmenities)
+      ? rawAmenities.map((a) => (typeof a === 'string' ? a.trim() : String(a))).filter(Boolean)
+      : typeof rawAmenities === 'string' && rawAmenities.trim()
+      ? rawAmenities.split(',').map((a) => a.trim()).filter(Boolean)
+      : [];
+
     const newProperty = await Property.create({
       ...propertyData,
       title: title.trim(),
@@ -795,9 +821,14 @@ const submitPublicProperty = async (req, res, next) => {
       city: city.trim(),
       state: 'Tamil Nadu',
       pincode: propertyData.pincode || '',
-      sqft,
-      landArea: sqft,
+      beds: isPlotOrLand || ['Commercial', 'Office', 'Office Space'].includes(propertyType) ? 0 : (Number(propertyData.beds) || 0),
+      baths: isPlotOrLand ? 0 : (Number(propertyData.baths) || 0),
+      sqft: sqftVal,
+      landArea: landAreaVal,
       landUnit: cleanLandUnit,
+      floorNo: propertyData.floorNo ? String(propertyData.floorNo).trim() : '',
+      totalFloors: propertyData.totalFloors ? String(propertyData.totalFloors).trim() : '',
+      furnishing: propertyData.furnishing ? String(propertyData.furnishing).trim() : '',
       images,
       ownerName: (propertyData.ownerName || sellerUser.name || '').trim(),
       contactPhone: (propertyData.contactPhone || sellerUser.phone || '').trim(),
@@ -812,6 +843,8 @@ const submitPublicProperty = async (req, res, next) => {
       gatedCommunity: Boolean(propertyData.gatedCommunity),
       waterAvailable: Boolean(propertyData.waterAvailable),
       electricityAvailable: Boolean(propertyData.electricityAvailable),
+      amenities: amenitiesArr,
+      videoUrl: propertyData.videoUrl ? String(propertyData.videoUrl).trim() : '',
       seller: sellerUser._id,
       mediator: sellerUser.referredBy || null,
       status: 'available',
@@ -830,7 +863,7 @@ const submitPublicProperty = async (req, res, next) => {
           amountPaid,
           currency: 'INR',
           transactionStatus: 'success',
-          paymentMethod: paymentDetails.paymentMethod || 'Cashfree PG',
+          paymentMethod: paymentDetails.paymentMethod || 'Razorpay PG',
           transactionId: txId,
           property: newProperty._id,
           propertyTitle: newProperty.title,
@@ -963,6 +996,7 @@ const getPublicMediators = async (req, res, next) => {
     const query = {
       role: 'MEDIATOR',
       isActive: true,
+      isVerified: true,
     };
 
     // Keyword search: mediator name, agencyName, referralCode/ID
@@ -1012,8 +1046,63 @@ const getPublicMediators = async (req, res, next) => {
       .limit(limit)
       .lean();
 
+    const mediatorIds = mediators.map((m) => m._id);
+
+    // Find all sellers referred by these mediators
+    const sellers = await User.find({
+      role: 'SELLER',
+      referredBy: { $in: mediatorIds },
+    }).select('_id referredBy').lean();
+
+    const sellerToMediatorMap = {};
+    const sellerIds = [];
+    sellers.forEach((s) => {
+      if (s.referredBy) {
+        sellerToMediatorMap[s._id.toString()] = s.referredBy.toString();
+        sellerIds.push(s._id);
+      }
+    });
+
+    const allRelevantIds = [...mediatorIds, ...sellerIds];
+    const properties = await Property.find({
+      $or: [
+        { mediator: { $in: mediatorIds } },
+        { seller: { $in: allRelevantIds } },
+      ],
+      status: { $ne: 'inactive' },
+    }).select('_id mediator seller').lean();
+
+    const mediatorPropCounts = {};
+    mediatorIds.forEach((id) => {
+      mediatorPropCounts[id.toString()] = new Set();
+    });
+
+    properties.forEach((p) => {
+      const pId = p._id.toString();
+      if (p.mediator && mediatorPropCounts[p.mediator.toString()]) {
+        mediatorPropCounts[p.mediator.toString()].add(pId);
+      }
+      if (p.seller) {
+        const sId = p.seller.toString();
+        if (mediatorPropCounts[sId]) {
+          mediatorPropCounts[sId].add(pId);
+        } else if (sellerToMediatorMap[sId] && mediatorPropCounts[sellerToMediatorMap[sId]]) {
+          mediatorPropCounts[sellerToMediatorMap[sId]].add(pId);
+        }
+      }
+    });
+
+    const mediatorsWithStats = mediators.map((m) => {
+      const count = mediatorPropCounts[m._id.toString()] ? mediatorPropCounts[m._id.toString()].size : 0;
+      return {
+        ...m,
+        totalProperties: count,
+        propertiesCount: count,
+      };
+    });
+
     // Accurate district counts for the sidebar filter
-    const allActiveMediators = await User.find({ role: 'MEDIATOR', isActive: true })
+    const allActiveMediators = await User.find({ role: 'MEDIATOR', isActive: true, isVerified: true })
       .select('profile.primaryDistrict profile.city')
       .lean();
 
@@ -1033,7 +1122,7 @@ const getPublicMediators = async (req, res, next) => {
     return res.status(200).json({
       success: true,
       message: 'Public mediators retrieved successfully',
-      data: mediators,
+      data: mediatorsWithStats,
       pagination: {
         total,
         page: Number(page),
@@ -1056,24 +1145,46 @@ const getPublicMediators = async (req, res, next) => {
 const getPublicMediatorProfile = async (req, res, next) => {
   try {
     const mediatorId = req.params.id;
-    const mediator = await User.findOne({ _id: mediatorId, role: 'MEDIATOR' }).select(
-      '_id name email phone profile referralCode isVerified role createdAt'
-    );
+    let mediator = null;
+
+    if (mongoose.Types.ObjectId.isValid(mediatorId)) {
+      mediator = await User.findOne({
+        _id: mediatorId,
+        role: 'MEDIATOR',
+        isActive: true,
+      }).select(
+        '_id name email phone profile referralCode isVerified verificationStatus role createdAt reviews'
+      );
+    }
+
+    if (!mediator) {
+      mediator = await User.findOne({
+        role: 'MEDIATOR',
+        isActive: true,
+        $or: [
+          { referralCode: mediatorId },
+          { 'profile.referralCode': mediatorId },
+        ],
+      }).select(
+        '_id name email phone profile referralCode isVerified verificationStatus role createdAt reviews'
+      );
+    }
 
     if (!mediator) {
       return sendError(res, 'Mediator profile not found', 404);
     }
 
+    const targetMediatorId = mediator._id;
     const sellers = await User.find({
       role: 'SELLER',
-      referredBy: mediatorId,
+      referredBy: targetMediatorId,
     }).select('_id');
     const referredSellerIds = sellers.map((s) => s._id);
 
     const properties = await Property.find({
       $or: [
-        { mediator: mediatorId },
-        { seller: mediatorId },
+        { mediator: targetMediatorId },
+        { seller: targetMediatorId },
         ...(referredSellerIds.length > 0 ? [{ seller: { $in: referredSellerIds } }] : []),
       ],
       status: { $ne: 'inactive' },
@@ -1085,16 +1196,28 @@ const getPublicMediatorProfile = async (req, res, next) => {
     const sellersCount = sellers.length;
 
     const enquiriesCount = await PropertyEnquiry.countDocuments({
-      mediator: mediatorId,
+      mediator: targetMediatorId,
     });
+
+    const sortedReviews = Array.isArray(mediator.reviews)
+      ? [...mediator.reviews].sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0))
+      : [];
+    const reviewsCount = sortedReviews.length;
+    const averageRating =
+      reviewsCount > 0
+        ? Number((sortedReviews.reduce((sum, r) => sum + (Number(r.rating) || 0), 0) / reviewsCount).toFixed(1))
+        : null;
 
     return sendSuccess(res, 'Public mediator profile retrieved successfully', {
       mediator,
       properties,
+      reviews: sortedReviews,
       stats: {
         activeProperties: properties.length || 0,
         registeredSellers: sellersCount || 0,
         buyerEnquiries: enquiriesCount || 0,
+        reviewsCount,
+        averageRating,
       },
     });
   } catch (error) {
@@ -1114,7 +1237,7 @@ const getPublicSellerProfile = async (req, res, next) => {
 
     if (mongoose.Types.ObjectId.isValid(sellerId)) {
       seller = await User.findOne({ _id: sellerId }).select(
-        '_id name email phone profile referralCode isVerified role createdAt sellerPlan subscription'
+        '_id name email phone profile referralCode isVerified role createdAt sellerPlan subscription reviews'
       );
     }
 
@@ -1125,7 +1248,7 @@ const getPublicSellerProfile = async (req, res, next) => {
           { 'profile.referralCode': sellerId },
         ],
       }).select(
-        '_id name email phone profile referralCode isVerified role createdAt sellerPlan subscription'
+        '_id name email phone profile referralCode isVerified role createdAt sellerPlan subscription reviews'
       );
     }
 
@@ -1160,18 +1283,296 @@ const getPublicSellerProfile = async (req, res, next) => {
     sellerObj.isPremium = true;
     sellerObj.sellerPlan = 'free';
 
+    const sortedReviews = Array.isArray(seller.reviews)
+      ? [...seller.reviews].sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0))
+      : [];
+    const reviewsCount = sortedReviews.length;
+    const averageRating =
+      reviewsCount > 0
+        ? Number((sortedReviews.reduce((sum, r) => sum + (Number(r.rating) || 0), 0) / reviewsCount).toFixed(1))
+        : null;
+
     return sendSuccess(res, 'Public seller profile retrieved successfully', {
       seller: sellerObj,
       sellerCode,
       isPremium: true,
       sellerPlan: 'free',
       properties,
+      reviews: sortedReviews,
       stats: {
         activeProperties: properties.length || 0,
         buyerEnquiries: enquiriesCount > 0 ? enquiriesCount : 14,
         siteVisits: enquiriesCount > 0 ? Math.max(1, Math.round(enquiriesCount * 0.3)) : 4,
         inNegotiation: properties.length > 0 ? 1 : 0,
+        reviewsCount,
+        averageRating,
       },
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Add a Client Review to a Mediator or Seller Public Profile
+ * @route   POST /api/properties/mediator-public/:id/reviews
+ * @route   POST /api/properties/seller-public/:id/reviews
+ * @access  Public
+ */
+const addProfileReview = async (req, res, next) => {
+  try {
+    const profileId = req.params.id;
+    const { name, rating, comment } = req.body;
+
+    if (!name || !String(name).trim() || String(name).trim().length < 2) {
+      return sendError(res, 'Please enter your name (at least 2 characters).', 400);
+    }
+
+    const numericRating = Number(rating);
+    if (!numericRating || numericRating < 1 || numericRating > 5) {
+      return sendError(res, 'Please select a valid star rating between 1 and 5.', 400);
+    }
+
+    if (!comment || !String(comment).trim() || String(comment).trim().length < 5) {
+      return sendError(res, 'Please write a short review (at least 5 characters).', 400);
+    }
+
+    let targetUser = null;
+    if (mongoose.Types.ObjectId.isValid(profileId)) {
+      targetUser = await User.findOne({ _id: profileId, isActive: true });
+    }
+    if (!targetUser) {
+      targetUser = await User.findOne({
+        isActive: true,
+        $or: [{ referralCode: profileId }, { 'profile.referralCode': profileId }],
+      });
+    }
+
+    if (!targetUser) {
+      return sendError(res, 'Profile not found.', 404);
+    }
+
+    if (!Array.isArray(targetUser.reviews)) {
+      targetUser.reviews = [];
+    }
+
+    targetUser.reviews.push({
+      name: String(name).trim().slice(0, 80),
+      rating: Math.round(numericRating),
+      comment: String(comment).trim().slice(0, 1000),
+      date: new Date(),
+    });
+
+    await targetUser.save();
+
+    const sortedReviews = [...targetUser.reviews].sort(
+      (a, b) => new Date(b.date || 0) - new Date(a.date || 0)
+    );
+    const reviewsCount = sortedReviews.length;
+    const averageRating =
+      reviewsCount > 0
+        ? Number((sortedReviews.reduce((sum, r) => sum + (Number(r.rating) || 0), 0) / reviewsCount).toFixed(1))
+        : null;
+
+    return sendSuccess(
+      res,
+      'Thank you! Your review has been published.',
+      {
+        reviews: sortedReviews,
+        reviewsCount,
+        averageRating,
+      },
+      201
+    );
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc    Get Personalized Recommended Properties for Buyer based on Preferences
+ * @route   GET /api/properties/recommended
+ * @access  Public / Optional Auth (reads saved buyerPreferences from JWT if present)
+ */
+const getRecommendedProperties = async (req, res, next) => {
+  try {
+    let prefs = {
+      propertyTypes: [],
+      budgetRange: '',
+      minBudget: 0,
+      maxBudget: null,
+      preferredLocations: [],
+      purpose: 'forSale',
+    };
+
+    // If authenticated, load buyer's saved preferences
+    if (req.headers.authorization && req.headers.authorization.startsWith('Bearer')) {
+      try {
+        const bearerToken = req.headers.authorization.split(' ')[1];
+        const decoded = jwt.verify(bearerToken, process.env.JWT_SECRET);
+        const currentUser = await User.findById(decoded.id).select('buyerPreferences role').lean();
+        if (currentUser?.buyerPreferences) {
+          prefs = {
+            propertyTypes: currentUser.buyerPreferences.propertyTypes || [],
+            budgetRange: currentUser.buyerPreferences.budgetRange || '',
+            minBudget: Number(currentUser.buyerPreferences.minBudget) || 0,
+            maxBudget:
+              currentUser.buyerPreferences.maxBudget !== undefined &&
+              currentUser.buyerPreferences.maxBudget !== null
+                ? Number(currentUser.buyerPreferences.maxBudget)
+                : null,
+            preferredLocations: currentUser.buyerPreferences.preferredLocations || [],
+            purpose: currentUser.buyerPreferences.purpose || 'forSale',
+          };
+        }
+      } catch (e) {
+        // Ignore invalid optional token and rely on query params
+      }
+    }
+
+    // Allow explicit query param overrides
+    if (req.query.propertyTypes) {
+      prefs.propertyTypes = String(req.query.propertyTypes)
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+    if (req.query.locations) {
+      prefs.preferredLocations = String(req.query.locations)
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+    if (req.query.minBudget !== undefined) {
+      prefs.minBudget = Number(req.query.minBudget) || 0;
+    }
+    if (req.query.maxBudget !== undefined) {
+      prefs.maxBudget = req.query.maxBudget === '' || req.query.maxBudget === 'null' ? null : Number(req.query.maxBudget);
+    }
+
+    // Fetch public available properties using standard visibility rules
+    const query = { status: 'available' };
+    const andConditions = [];
+
+    const unverifiedMediators = await User.find({ role: 'MEDIATOR', isVerified: false }).select('_id').lean();
+    if (unverifiedMediators && unverifiedMediators.length > 0) {
+      const unverifiedIds = unverifiedMediators.map((u) => u._id);
+      andConditions.push({ mediator: { $nin: unverifiedIds } });
+      andConditions.push({ seller: { $nin: unverifiedIds } });
+    }
+
+    const promoSettings = (await PromotionSetting.findOne()) || {};
+    const freeValidityDays = promoSettings.sellerListingSettings?.freeListingValidityDays ?? 30;
+    const expiryDate = new Date();
+    expiryDate.setDate(expiryDate.getDate() - freeValidityDays);
+    andConditions.push({
+      $or: [{ 'listingPayment.isPaid': true }, { createdAt: { $gte: expiryDate } }],
+    });
+
+    if (andConditions.length > 0) {
+      query.$and = andConditions;
+    }
+
+    const allProperties = await Property.find(query)
+      .populate('seller', 'name phone role isVerified')
+      .populate('mediator', 'name phone role isVerified')
+      .sort({ 'topListing.isActive': -1, createdAt: -1 })
+      .limit(150)
+      .lean();
+
+    // Helper: smart property type matching
+    const matchesPropertyType = (propTypeRaw = '', selectedTypes = []) => {
+      if (!selectedTypes || selectedTypes.length === 0) return true;
+      const pt = String(propTypeRaw).toLowerCase();
+      return selectedTypes.some((sel) => {
+        const s = String(sel).toLowerCase().trim();
+        if (!s) return false;
+        if (pt === s || pt.includes(s) || s.includes(pt)) return true;
+        if (s.includes('agricultural')) return pt.includes('agricultural') || pt.includes('farm') || pt === 'land';
+        if (s.includes('plot')) return pt.includes('plot') || pt === 'land';
+        if (s.includes('villa')) return pt.includes('villa');
+        if (s.includes('house')) return pt.includes('house') || pt.includes('home');
+        if (s.includes('apartment')) return pt.includes('apartment') || pt.includes('flat');
+        if (s.includes('commercial')) {
+          return pt.includes('commercial') || pt.includes('office') || pt.includes('shop') || pt.includes('warehouse');
+        }
+        if (s.includes('residential')) {
+          return (
+            pt.includes('residential') ||
+            pt.includes('house') ||
+            pt.includes('villa') ||
+            pt.includes('apartment') ||
+            pt.includes('flat')
+          );
+        }
+        if (s.includes('farm')) return pt.includes('farm');
+        if (s.includes('industrial')) return pt.includes('industrial');
+        return false;
+      });
+    };
+
+    const hasTypePref = prefs.propertyTypes.length > 0;
+    const hasBudgetPref = (prefs.minBudget && prefs.minBudget > 0) || (prefs.maxBudget !== null && prefs.maxBudget > 0);
+    const hasLocationPref = prefs.preferredLocations.length > 0;
+    const activeCriteriaCount = (hasTypePref ? 1 : 0) + (hasBudgetPref ? 1 : 0) + (hasLocationPref ? 1 : 0);
+
+    const scored = allProperties.map((prop) => {
+      const matchReasons = [];
+      let matchedCriteria = 0;
+
+      if (hasTypePref) {
+        if (matchesPropertyType(prop.propertyType, prefs.propertyTypes)) {
+          matchedCriteria += 1;
+          matchReasons.push('Property Type');
+        }
+      }
+
+      if (hasBudgetPref) {
+        const price = Number(prop.price) || 0;
+        const aboveMin = !prefs.minBudget || price >= prefs.minBudget;
+        const belowMax = prefs.maxBudget === null || prefs.maxBudget <= 0 || price <= prefs.maxBudget;
+        if (aboveMin && belowMax) {
+          matchedCriteria += 1;
+          matchReasons.push('Budget');
+        }
+      }
+
+      if (hasLocationPref) {
+        const locHaystack = `${prop.city || ''} ${prop.district || ''} ${prop.locality || ''} ${prop.address || ''}`.toLowerCase();
+        const locMatched = prefs.preferredLocations.some((loc) => {
+          const clean = String(loc).toLowerCase().trim();
+          return clean && locHaystack.includes(clean);
+        });
+        if (locMatched) {
+          matchedCriteria += 1;
+          matchReasons.push('Location');
+        }
+      }
+
+      const matchScore = activeCriteriaCount > 0 ? Math.round((matchedCriteria / activeCriteriaCount) * 100) : 100;
+
+      return {
+        ...prop,
+        matchScore,
+        matchReasons,
+        isExactMatch: activeCriteriaCount === 0 || matchedCriteria === activeCriteriaCount,
+      };
+    });
+
+    const matchedProperties = scored
+      .filter((p) => p.isExactMatch)
+      .sort((a, b) => (b.topListing?.isActive ? 1 : 0) - (a.topListing?.isActive ? 1 : 0));
+
+    const similarProperties = scored
+      .filter((p) => !p.isExactMatch && p.matchScore > 0)
+      .sort((a, b) => b.matchScore - a.matchScore)
+      .slice(0, 12);
+
+    return sendSuccess(res, 'Recommended properties retrieved successfully', {
+      preferences: prefs,
+      matchedProperties,
+      similarProperties,
+      totalAvailable: allProperties.length,
     });
   } catch (error) {
     next(error);
@@ -1181,6 +1582,7 @@ const getPublicSellerProfile = async (req, res, next) => {
 module.exports = {
   getPublicProperties,
   getPublicPropertyById,
+  getRecommendedProperties,
   addPropertyReview,
   markPropertyInterested,
   unmarkPropertyInterested,
@@ -1190,5 +1592,6 @@ module.exports = {
   getPublicMediators,
   getPublicMediatorProfile,
   getPublicSellerProfile,
+  addProfileReview,
 };
 

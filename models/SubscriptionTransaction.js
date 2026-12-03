@@ -92,5 +92,6 @@ const SubscriptionTransactionSchema = new mongoose.Schema(
 SubscriptionTransactionSchema.index({ user: 1, createdAt: -1 });
 SubscriptionTransactionSchema.index({ transactionStatus: 1 });
 SubscriptionTransactionSchema.index({ createdAt: -1 });
+SubscriptionTransactionSchema.index({ transactionStatus: 1, purchaseDate: -1 });
 
 module.exports = mongoose.model('SubscriptionTransaction', SubscriptionTransactionSchema);
